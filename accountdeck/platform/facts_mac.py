@@ -29,6 +29,8 @@ MUSE_BIN_DIR = (".local", "bin")
 MUSE_VERSION_FILE = ".muse-version"
 MUSE_BINARY = re.compile(r"muse-bin-(\d+)\.(\d+)\.(\d+)-R(\d+)(?:\.(\d+))?")
 MUSE_NOT_INSTALLED = "Install Muse Code and sign in once, then try again."
+ANTIGRAVITY_LAUNCHER = (".local", "bin", "agy")
+ANTIGRAVITY_NOT_INSTALLED = "Install Antigravity CLI (agy) and sign in once, then try again."
 
 
 # ---- the data folder and helper work folders ----
@@ -116,6 +118,20 @@ def muse_exe(paths) -> Path:
             if _is_native(candidate):
                 return candidate
     raise DeckError(MUSE_NOT_INSTALLED, "not_installed")
+
+
+def antigravity_exe(paths) -> Path:
+    """The Antigravity CLI binary (`agy`). `paths.antigravity_exe` when it exists (synthetic paths); live,
+    `agy` on PATH then ~/.local/bin/agy (launchd's PATH does not include it). Only a native (Mach-O)
+    binary is ever returned."""
+    if paths.antigravity_exe is not None and Path(paths.antigravity_exe).is_file():
+        return Path(paths.antigravity_exe)
+    if paths.mode == "live":
+        home = Path(paths.home)
+        for candidate in (shutil.which("agy"), home.joinpath(*ANTIGRAVITY_LAUNCHER)):
+            if candidate and _is_native(Path(candidate)):
+                return Path(candidate).resolve()
+    raise DeckError(ANTIGRAVITY_NOT_INSTALLED, "not_installed")
 
 
 def _codex_binary(path: Path, home: Path) -> Path | None:

@@ -16,6 +16,7 @@ import uuid
 
 from ..config import SafetyViolation
 from ..core import atomic_write, json_bytes
+from .antigravity import Antigravity, identity_key as antigravity_identity
 from .codex import AUTH_CLAIMS, Codex, jwt_claims
 from .errors import ProviderError
 from .muse import Muse, identity_key as muse_identity
@@ -105,6 +106,60 @@ class FakeMuse(Muse):
         return payload
 
 
+class FakeAntigravity(Antigravity):
+    """Antigravity with scripted `agy --output-format json --prompt /usage` answers instead of the binary."""
+
+    def __init__(self, paths, script=(), *, scripts=None, now=time.time, timings=None, sleep=time.sleep):
+        super().__init__(paths, None, timings=timings, clock=now, sleep=sleep)
+        self.default = Timeline(script, now)
+        self.timelines = {key: Timeline(value, now) for key, value in (scripts or {}).items()}
+
+    def _run_usage(self, home, *, isolated):
+        if isolated:
+            path = Path(home) / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+            doc = json.loads(path.read_bytes())
+            exp = self._doc_expiry(doc)
+            if exp is not None and exp <= self.clock():
+                _renew_antigravity_auth(path, doc, self.clock())
+        else:
+            doc = self.live_document() or {}
+        payload = self.timelines.get(antigravity_identity(doc), self.default).current()
+        if payload is None:
+            raise ProviderError("codex", detail="no_script", message="Antigravity could not report usage right now.")
+        return payload
+
+    @staticmethod
+    def _doc_expiry(doc):
+        from .antigravity import expiry
+        return expiry(doc)
+
+
+def antigravity_auth(email, *, now=None, lifetime=3600, refresh_token=None, user_tier="Pro"):
+    """An Antigravity StoredToken document for `email`."""
+    now = time.time() if now is None else now
+    doc = {
+        "token": {
+            "access_token": "synthetic-agy-access-" + secrets.token_hex(12),
+            "token_type": "Bearer",
+            "refresh_token": refresh_token or ("synthetic-agy-refresh-" + secrets.token_hex(12)),
+            "expiry": _iso(now + lifetime),
+        },
+        "id_token_email": email,
+        "writer_id": "synthetic-writer",
+    }
+    if user_tier:
+        doc["user_tier"] = user_tier
+    return doc
+
+
+def _renew_antigravity_auth(path, doc, now):
+    tok = doc["token"]
+    tok.update(access_token="synthetic-agy-access-" + secrets.token_hex(12),
+               refresh_token="synthetic-agy-refresh-" + secrets.token_hex(12),
+               expiry=_iso(now + 3600))
+    atomic_write(path, json_bytes(doc))
+
+
 def muse_auth(email, *, storage="file", now=None, lifetime=3600, refresh_token=None):
     """A Muse auth.json document for `email`. storage=None is what Muse 1.4.13 writes in file mode (seen
     2026-10-26): an access token and an API key, with no storage field, refresh token or expiry. "file" holds
@@ -151,24 +206,31 @@ class FakeStatusSource(StatusSource):
 
 
 def build_fake_home(paths, *, codex_identity, codex_exp_offset=9 * 86400, now=None, muse_email=None,
-                    muse_storage="file"):
-    """Writes a synthetic Codex installation into a Paths.synthetic tree and returns {"paths", "codex",
-    "codex_exe", "muse_exe"} (see _fake_codex). Muse: auth.json for `muse_email` (when given) in
-    `muse_storage` mode, and `paths.muse_exe` as a synthetic muse binary."""
+                    muse_storage="file", antigravity_email=None, antigravity_tier="Pro"):
+    """Writes a synthetic Codex/Muse/Antigravity installation into a Paths.synthetic tree."""
     if getattr(paths, "mode", None) != "synthetic" or getattr(paths, "temp_root", None) is None:
         raise SafetyViolation("build_fake_home writes only into Paths.synthetic trees.")
     root = Path(paths.temp_root).resolve()
-    targets = [paths.codex_home, paths.home, paths.muse_config] \
-        + ([paths.codex_exe] if paths.codex_exe else []) + ([paths.muse_exe] if paths.muse_exe else [])
+    targets = ([paths.codex_home, paths.home, paths.muse_config, paths.antigravity_config]
+               + ([paths.codex_exe] if paths.codex_exe else [])
+               + ([paths.muse_exe] if paths.muse_exe else [])
+               + ([paths.antigravity_exe] if paths.antigravity_exe else []))
     if not all(Path(target).resolve().is_relative_to(root) for target in targets):
         raise SafetyViolation("A synthetic path points outside its test root.")
     now = time.time() if now is None else now
     codex = _fake_codex(paths, codex_identity, now, exp_offset=codex_exp_offset)
     codex_exe = _write_codex_stub(Path(paths.codex_exe), paths.python_exe) if paths.codex_exe else None
     muse_exe = _write_stub(Path(paths.muse_exe), paths.python_exe, STUB_MUSE) if paths.muse_exe else None
+    antigravity_exe = (_write_stub(Path(paths.antigravity_exe), paths.python_exe, STUB_ANTIGRAVITY)
+                       if paths.antigravity_exe else None)
     if muse_email:
-        atomic_write(Path(paths.muse_config) / "auth.json", json_bytes(muse_auth(muse_email, storage=muse_storage, now=now)))
-    return {"paths": paths, "codex_exe": codex_exe, "muse_exe": muse_exe, "codex": codex}
+        atomic_write(Path(paths.muse_config) / "auth.json",
+                     json_bytes(muse_auth(muse_email, storage=muse_storage, now=now)))
+    if antigravity_email:
+        atomic_write(Path(paths.antigravity_config) / "antigravity-oauth-token",
+                     json_bytes(antigravity_auth(antigravity_email, now=now, user_tier=antigravity_tier)))
+    return {"paths": paths, "codex_exe": codex_exe, "muse_exe": muse_exe, "antigravity_exe": antigravity_exe,
+            "codex": codex}
 
 
 def _fake_codex(paths, identity, now, *, exp_offset):
@@ -394,6 +456,146 @@ def main(argv):
         print("muse 1.4.13-R6996.1 (synthetic)")
         return 0
     return fail("muse stub: synthetic test binary")
+
+
+sys.exit(main(sys.argv[1:]))
+'''
+
+
+STUB_ANTIGRAVITY = r'''"""Synthetic Antigravity CLI for AccountDeck tests and demos: `--output-format json --prompt /usage`
+and `login`, no network. Reads and writes `$HOME/.gemini/antigravity-cli/antigravity-oauth-token`."""
+import datetime as dt
+import hashlib
+import json
+import os
+import secrets
+import sys
+import time
+from pathlib import Path
+
+
+def auth_path():
+    return Path(os.environ.get("HOME") or Path.home()) / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+
+
+def save(doc):
+    path = auth_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name("antigravity-oauth-token.tmp")
+    temporary.write_text(json.dumps(doc), encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def fail(text):
+    sys.stderr.write(text + "\n")
+    return 1
+
+
+def redirected():
+    allowed = {"AGY_CLI_DISABLE_AUTO_UPDATE"}
+    return sorted(name for name in os.environ
+                  if (name.upper().startswith(("AGY_", "ANTIGRAVITY_", "GEMINI_", "GOOGLE_", "CLOUDCODE_"))
+                      and name not in allowed))
+
+
+def iso(when):
+    return dt.datetime.fromtimestamp(when, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_expiry(raw):
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.timestamp()
+
+
+def usage():
+    if os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"):
+        return fail("Error: API key is set; this stub only reads account logins.")
+    if redirected():
+        return fail("Error: redirect settings reached this stub: " + ", ".join(redirected()))
+    try:
+        doc = json.loads(auth_path().read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return fail("not signed in: run 'agy', sign in, then try again")
+    tok = doc.get("token") if isinstance(doc, dict) else None
+    if not isinstance(tok, dict) or not (tok.get("access_token") or tok.get("refresh_token")):
+        return fail("not signed in: run 'agy', sign in, then try again")
+    if tok.get("refresh_token") == "synthetic-revoked":
+        return fail("Error: token refresh failed (invalid_grant); please sign in again")
+    if tok.get("refresh_token") == "synthetic-flaky":
+        return fail("Error: temporary network timeout contacting quota endpoint")
+    now = time.time()
+    exp = parse_expiry(tok.get("expiry"))
+    if exp is not None and exp <= now:
+        if not tok.get("refresh_token"):
+            return fail("Error: unauthorized; access token expired and no refresh token is present")
+        tok.update(access_token="synthetic-agy-access-" + secrets.token_hex(12),
+                   refresh_token="synthetic-agy-refresh-" + secrets.token_hex(12),
+                   expiry=iso(now + 3600))
+        save(doc)
+    email = str(doc.get("id_token_email") or "")
+    seed = int(hashlib.sha256(email.encode()).hexdigest(), 16)
+    g5 = round(1.0 - float(seed % 60) / 100.0, 4)
+    gw = round(1.0 - float(seed // 60 % 85) / 100.0, 4)
+    p5 = round(1.0 - float(seed // 5100 % 40) / 100.0, 4)
+    pw = round(1.0 - float(seed // 204000 % 50) / 100.0, 4)
+    print(json.dumps({"command": {"name": "usage", "data": {"groups": [
+        {"name": "Gemini", "buckets": [
+            {"id": "gemini-5h", "window": "5h", "remaining_fraction": g5, "reset_time": iso(now + 7200), "disabled": False},
+            {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": gw, "reset_time": iso(now + 259200), "disabled": False},
+        ]},
+        {"name": "3P", "buckets": [
+            {"id": "3p-5h", "window": "5h", "remaining_fraction": p5, "reset_time": iso(now + 7200), "disabled": False},
+            {"id": "3p-weekly", "window": "weekly", "remaining_fraction": pw, "reset_time": iso(now + 259200), "disabled": False},
+        ]},
+    ]}}}))
+    return 0
+
+
+def login():
+    if redirected():
+        return fail("Error: redirect settings reached this stub: " + ", ".join(redirected()))
+    approve = auth_path().with_name("stub-approve")
+    deny = auth_path().with_name("stub-deny")
+    for _ in range(6000):
+        if deny.exists():
+            return fail("Error: sign-in cancelled.")
+        if approve.exists():
+            email = approve.read_text(encoding="utf-8").strip()
+            now = time.time()
+            save({
+                "token": {
+                    "access_token": "synthetic-agy-access-" + secrets.token_hex(12),
+                    "token_type": "Bearer",
+                    "refresh_token": "synthetic-agy-refresh-" + secrets.token_hex(12),
+                    "expiry": iso(now + 3600),
+                },
+                "id_token_email": email,
+                "user_tier": "Pro",
+                "writer_id": "synthetic-writer",
+            })
+            approve.unlink()
+            print("Signed in as " + email, flush=True)
+            return 0
+        time.sleep(0.1)
+    return fail("Error: sign-in timed out.")
+
+
+def main(argv):
+    if ("--print" in argv or "--prompt" in argv) and "/usage" in argv:
+        return usage()
+    if argv[:1] == ["login"] or not argv:
+        return login()
+    if argv[:1] == ["--version"]:
+        print("agy 0.0.1 (synthetic)")
+        return 0
+    return fail("agy stub: synthetic test binary")
 
 
 sys.exit(main(sys.argv[1:]))

@@ -17,7 +17,7 @@ from .rules import ATTENTION_KINDS, DORMANT_DAYS  # noqa: F401  (enum and thresh
 
 # ---- frozen enums ----
 MODES = ("live", "demo")
-PROVIDERS = ("codex", "claude_cli", "muse")
+PROVIDERS = ("codex", "claude_cli", "muse", "antigravity")
 STATUS_LEVELS = ("ok", "degraded", "outage", "unknown")
 STATUS_SOURCES = ("statuspage", "observed", "none")
 ACCOUNT_STATES = ("ok", "limited", "stale", "needs_signin", "error", "unknown")
@@ -62,7 +62,7 @@ ACTIONS = ("refresh", "rename", "switch-plan", "switch", "cancel", "dismiss", "d
            "test-notification", "cli-exclude", "cli-undo", "demo-clock", "import-bundle-preview", "import-bundle",
            "import-bundle-dismiss")
 INTERNAL_SETTINGS = ("recommender_state", "alert_latches")  # = config's internal keys
-UNSAVED_IDS = {"codex": "unsaved-codex", "muse": "unsaved-muse"}
+UNSAVED_IDS = {"codex": "unsaved-codex", "muse": "unsaved-muse", "antigravity": "unsaved-antigravity"}
 MOVE_IMPORT_OUTCOMES = ("new", "updated", "filled", "kept", "on_pc", "left_out", "failed")
 
 _SETTING_RULES = {
@@ -459,8 +459,9 @@ def _check_account_fields(a, path, now, r):
 def _check_account_reading(a, path, now, r):
     """The age the account claims matches its last reading, and each window is right for that reading."""
     if a["saved"] is False or a["id"] in UNSAVED_IDS.values():
-        if a["id"] != UNSAVED_IDS[a["provider"]] or a["saved"] or not a["active"] or a["switchable"]:
-            r.add(path, "only 'unsaved-codex' / 'unsaved-muse' may be unsaved, and they are active and not switchable")
+        if a["id"] != UNSAVED_IDS.get(a["provider"]) or a["saved"] or not a["active"] or a["switchable"]:
+            r.add(path, "only 'unsaved-codex' / 'unsaved-muse' / 'unsaved-antigravity' may be unsaved, "
+                        "and they are active and not switchable")
     at = a["last_good_at"]
     tier = None if at is None else rules.age_tier(now - at, a["active"])
     if a["age_tier"] != tier:
@@ -641,7 +642,7 @@ def _check_providers(providers, accounts, r):
         r.flag(entry["paused"], f"{path}.paused")
         if p == "codex":
             _check_codex_running(entry["running"], f"{path}.running", r)
-        elif p == "muse":
+        elif p in ("muse", "antigravity"):
             _check_muse_running(entry["running"], f"{path}.running", r)
         else:
             _check_terminal(entry, path, accounts, r)

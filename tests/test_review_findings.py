@@ -278,7 +278,7 @@ class DashboardRowsTest(unittest.TestCase):
         page, errors = support.render(self, state)
         self.assertEqual(errors, [])
         providers = {a["provider"] for a in state["accounts"]}
-        self.assertEqual(providers, {"claude_cli", "codex", "muse"})
+        self.assertEqual(providers, {"claude_cli", "codex", "muse", "antigravity"})
         for account in state["accounts"]:
             with self.subTest(provider=account["provider"], account=account["label"]):
                 row = support.element(page, "li", f'data-id="{account["id"]}"')

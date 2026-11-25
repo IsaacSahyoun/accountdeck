@@ -14,6 +14,8 @@
       empty: 'Use Add Account to sign in to a Muse account here. To save the account Muse uses now, Muse must keep its login '
         + 'in a file: run env -u TBH_CREDENTIAL_BACKEND muse logout, add export TBH_CREDENTIAL_BACKEND=file to ~/.zshrc, '
         + 'open a new terminal, run muse login, then choose Save Current Account.' },
+    { provider: 'antigravity', hint: 'Close Antigravity sessions before switching. Settings and history stay shared.',
+      empty: 'Sign in to Antigravity first, then choose Save Current Account. Or use Add Account to sign in through a private Terminal window.' },
   ];
   let sections = null;                           // built once: [{provider, node, buttons, list, empty}]
 

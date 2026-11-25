@@ -48,9 +48,10 @@ __all__ = [
 ]
 
 KINDS = ("codex_tui", "codex_daemon", "codex_daemon_updater", "codex_app_server_child", "codex_desktop",
-         "muse_session", "muse_host", "other")
+         "muse_session", "muse_host", "agy_session", "agy_host", "other")
 CONSUMER_KINDS = frozenset({"codex_tui", "codex_app_server_child", "codex_desktop"})
 MUSE_KINDS = frozenset({"muse_session", "muse_host"})     # every Muse process uses the Muse login
+AGY_KINDS = frozenset({"agy_session", "agy_host"})        # every Antigravity CLI process uses its login
 STOPPABLE_CONSUMER_KINDS = frozenset({"codex_tui", "codex_app_server_child"})
 
 # ---- what this Mac's processes are called, compared lower-case ----
@@ -64,16 +65,17 @@ NOT_A_SESSION_NAMES = frozenset({"chrome-native-host", "cowork-svc", "shipit"})
 PROTECTED_NAMES = frozenset({"chrome-native-host", "cowork-svc", "chatgpt", "shipit"})   # never signalled
 # Muse Code runs as ~/.local/bin/muse-bin-<version> (its launcher `exec`s it), so such a row is "muse".
 MUSE_NAMES = frozenset({"muse"})
-CMDLINE_NAMES = frozenset({"codex", "chatgpt", "muse"})    # the only rows whose argv is read
-INSPECTED_NAMES = CODEX_NAMES | CODEX_APP_NAMES | MUSE_NAMES
+AGY_NAMES = frozenset({"agy"})
+CMDLINE_NAMES = frozenset({"codex", "chatgpt", "muse", "agy"})    # the only rows whose argv is read
+INSPECTED_NAMES = CODEX_NAMES | CODEX_APP_NAMES | MUSE_NAMES | AGY_NAMES
 # The Claude Code that Claude Desktop bundles: ~/Library/Application Support/Claude/claude-code/<version>/claude.
 # It is never the terminal's Claude Code (find_claude_cli).
 CODE_CHILD_PATH = re.compile(r"/claude/claude-code/[^/]+/claude$", re.IGNORECASE)
 CODEX_APP_PATH = re.compile(r"(?:^|/)ChatGPT\.app/Contents/", re.IGNORECASE)   # if its plist is unreadable
 MUSE_BIN_PATH = re.compile(r"/muse-bin-[^/]+$")     # Muse Code's binary, whatever its version string
 
-# META_API_KEY takes priority over Muse's account login, so no helper may inherit it.
-API_KEY_NAMES = ("OPENAI_API_KEY", "CODEX_API_KEY", "META_API_KEY")
+# API keys that override account sign-ins, so no helper may inherit them.
+API_KEY_NAMES = ("OPENAI_API_KEY", "CODEX_API_KEY", "META_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY")
 PIPE, DEVNULL = subprocess.PIPE, subprocess.DEVNULL   # spawn() stdio for callers, which may not name subprocess
 
 FILETIME_EPOCH = 11644473600          # seconds from 1601-01-01 (FILETIME) to 1970-01-01 (Unix)
@@ -249,6 +251,12 @@ def _kind(row: ProcessInfo, paths) -> str:
         except ValueError:
             words = []
         return "muse_host" if len(words) > 1 and words[1] == "serve" else "muse_session"
+    if name in AGY_NAMES:
+        try:
+            words = shlex.split(row.cmdline or "")
+        except ValueError:
+            words = []
+        return "agy_host" if len(words) > 1 and words[1] in ("acp", "remote-control", "mic-serve") else "agy_session"
     return "other"
 
 
@@ -429,6 +437,12 @@ class ProcessController(abc.ABC):
         excluded = self._helper_tree() if rows else set()
         return [row for row in rows if (row.pid, row.ctime) not in excluded]
 
+    def antigravity_consumers(self, rows=None) -> list[ProcessInfo]:
+        """Antigravity CLI processes using the Antigravity login; AccountDeck's own helpers do not count."""
+        rows = [row for row in (self.snapshot() if rows is None else rows) if row.kind in AGY_KINDS]
+        excluded = self._helper_tree() if rows else set()
+        return [row for row in rows if (row.pid, row.ctime) not in excluded]
+
     def codex_daemon(self) -> ProcessInfo | None:
         daemons = self.classify(self.snapshot())["codex_daemon"]
         return daemons[0] if daemons else None
@@ -592,6 +606,12 @@ class FakeProcessController(ProcessController):
         arguments = {"muse_session": [], "muse_host": ["serve"]}[kind]
         return self.add_row("muse", path=exe, parent=parent, cmdline=shlex.join([str(exe), *arguments]))
 
+    def add_antigravity(self, kind: str = "agy_session", *, parent: int = 1) -> ProcessInfo:
+        """An Antigravity CLI process of the given kind (agy_session: interactive CLI; agy_host: `agy acp`)."""
+        exe = Path(self.paths.home) / ".local" / "bin" / "agy"
+        arguments = {"agy_session": [], "agy_host": ["acp"]}[kind]
+        return self.add_row("agy", path=exe, parent=parent, cmdline=shlex.join([str(exe), *arguments]))
+
     def add_codex(self, kind: str = "codex_tui", *, parent: int = 1) -> ProcessInfo:
         """A Codex process of the given kind (codex_tui, codex_daemon, codex_daemon_updater,
         codex_app_server_child, codex_desktop)."""
@@ -675,6 +695,15 @@ class FakeProcessController(ProcessController):
             raise SafetyViolation("Only synthetic enrollment paths are allowed.")
         process = {"exited": False}
         self.calls.append(("launch_claude_cli", str(config_dir), process))
+        return process
+
+    def launch_antigravity_login(self, agy_exe, home, cwd, *, env, remove_env):
+        if not all(is_test_owned_path(p) for p in (agy_exe, home, cwd)):
+            raise SafetyViolation("Only synthetic Antigravity enrollment paths are allowed.")
+        process = self.spawn_helper([agy_exe, "login"], home=home, cwd=str(home), env=env,
+                                    remove_env=remove_env, stdin=DEVNULL, stdout=PIPE, stderr=DEVNULL,
+                                    text=True, encoding="utf-8")
+        self.calls.append(("launch_antigravity_login", str(home)))
         return process
 
     def cli_enrollment_exited(self, process):

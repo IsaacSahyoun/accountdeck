@@ -13,17 +13,20 @@ from .accounts import GUARDS
 from .core import is_frozen
 from .platform import facts_mac
 from .procs import helper_running
-from .providers import codex, muse
+from .providers import antigravity, codex, muse
 
 # folder name prefix -> (client, where its login is inside the folder); None for a folder that holds no login
 # ("cookies-" is the folder an older build read Claude Desktop's usage in; one left behind is still removed)
 KINDS = {"probe-": ("codex", "auth.json"), "login-": ("codex", "auth.json"),
          "muse-probe-": ("muse", "muse/auth.json"), "muse-login-": ("muse", "muse/auth.json"),
+         "agy-probe-": ("antigravity", ".gemini/antigravity-cli/antigravity-oauth-token"),
+         "agy-login-": ("antigravity", ".gemini/antigravity-cli/antigravity-oauth-token"),
          "cookies-": None}
 # Whether a copy is a whole login. A usage check that must not renew is handed one with a blank refresh token,
 # and the saved copy already holds everything such a copy has.
 WHOLE = {"codex": lambda doc: codex.fingerprint(doc) is not None,
-         "muse": lambda doc: muse.is_file_login(doc) and muse.meta_block(doc).get("refresh_token") != ""}
+         "muse": lambda doc: muse.is_file_login(doc) and muse.meta_block(doc).get("refresh_token") != "",
+         "antigravity": lambda doc: antigravity.is_complete_login(doc)}
 
 
 def sweep(engine) -> int:
@@ -82,6 +85,6 @@ def _keep(engine, client, path):
 
 def _offer(engine, client, key, doc):
     """The vault's answer to a found copy for saved account `key`, by the rule a usage check's copy is stored under."""
-    if client == "muse":
-        return engine.accounts._put_muse(key, doc, "probe")
+    if client in ("muse", "antigravity"):
+        return engine.accounts._put_rotating(client, key, doc, "probe")
     return engine.vault.put_guarded(key, doc, "probe", *GUARDS[client])

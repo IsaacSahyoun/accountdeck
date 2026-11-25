@@ -17,14 +17,14 @@
 
   const STRINGS = freeze({
     app: 'AccountDeck 2',
-    apps: { codex: 'Codex', claude_cli: 'Claude Code', muse: 'Muse Code' },
+    apps: { codex: 'Codex', claude_cli: 'Claude Code', muse: 'Muse Code', antigravity: 'Antigravity' },
 
     shell: {
       version: 'AccountDeck {version}', updated: 'Updated {age} ago', updatedNow: 'Updated just now',
       checking: 'Checking now…', paused: 'Usage checks paused', stillChecking: 'Still checking… last update {age} ago',
       refreshed: 'Accounts refreshed.', themeChanged: 'Appearance: {mode}',
       quitTitle: 'Quit AccountDeck 2?',
-      quitBody: 'Usage checks, auto-switch and alerts stop until you open it again. Claude, Codex and Muse keep running as they are.',
+      quitBody: 'Usage checks, auto-switch and alerts stop until you open it again. Claude, Codex, Muse and Antigravity keep running as they are.',
       shortcuts: 'Keyboard Shortcuts', demo: 'Demo clock', demoOffset: '{sign}{offset} from the demo time',
       demoNow: 'At the demo time', switching: 'Switching…',
     },
@@ -123,6 +123,7 @@
     modal: {
       switchTerminals: 'Switch your terminals to {label}?',
       switchCodex: 'Switch Codex to {label}?', switchMuse: 'Switch Muse to {label}?',
+      switchAntigravity: 'Switch Antigravity to {label}?',
       reconfirm: 'The running sessions changed. Please confirm again.',
       savesOutgoing: "Your current account ({label}) isn't saved yet — it will be saved so you can switch back.",
       running: 'Running now', will: 'What will happen', stays: 'What stays with you',
@@ -130,6 +131,7 @@
       blocked: 'This cannot start yet.',
       consumers: '{n} Codex sessions are running. Switch when they finish, or end them one by one.',
       museConsumers: '{n} Muse sessions are open. The switch waits until you close them.',
+      antigravityConsumers: '{n} Antigravity sessions are open. The switch waits until you close them.',
       progressTitle: 'Working…',
       purpose: {
         add: 'Add a Codex account', capture: 'Save the account Codex is signed in to?',
@@ -141,10 +143,16 @@
         recover: 'Recover the previous Muse sign-in?', 'finish-login': 'Save the new Muse account?',
         'cancel-login': 'Stop adding the Muse account?',
       },
+      purposeAntigravity: {
+        add: 'Add an Antigravity account', capture: 'Save the account Antigravity is signed in to?',
+        recover: 'Recover the previous Antigravity sign-in?', 'finish-login': 'Save the new Antigravity account?',
+        'cancel-login': 'Stop adding the Antigravity account?',
+      },
       endTitle: 'End this Codex session?', endBody: 'It stops right away; anything it was doing is interrupted.',
       consumerFrom: 'from {parent}', consumerStarted: 'started {clock}',
       consumerKind: { tui: 'Codex in a terminal', exec: 'A Codex command', app_server_child: 'Codex in an editor', other: 'A Codex session' },
       museConsumerKind: { tui: 'Muse in a terminal', app_server_child: 'Muse session host (muse serve)', other: 'A Muse session' },
+      antigravityConsumerKind: { tui: 'Antigravity in a terminal', app_server_child: 'Antigravity host (agy acp)', other: 'An Antigravity session' },
     },
     progress: {
       title: 'Switching to {label}', waitingOn: 'Waiting for {names}',
@@ -159,6 +167,8 @@
       codexTitle: 'Finish signing in with ChatGPT', codex: 'Your new Codex account appears here once you have signed in.',
       museTitle: 'Finish signing in with Meta',
       muse: 'Open the sign-in page, check the code matches, and approve it. Then choose Save Sign-In.',
+      antigravityTitle: 'Finish signing in to Antigravity',
+      antigravity: 'Sign in with Google in the Terminal window that opened, then choose Save Sign-In.',
       open: 'Open Sign-In Page', saveCodex: 'Save Sign-In', cancel: 'Cancel Sign-In',
       deviceCode: 'Device code: {code}',
     },

@@ -25,7 +25,7 @@ from accountdeck.procs import consent_refusal
 from accountdeck.providers import codex as codex_module
 from accountdeck.providers.fake import test_cipher
 
-THREE = ("claude_cli", "codex", "muse")
+CLIENTS = ("claude_cli", "codex", "muse", "antigravity")
 PASSPHRASE = "synthetic passphrase for tests"
 SCRYPT_N = 2 ** 10
 
@@ -201,10 +201,10 @@ class HiddenAccountTest(LeftByAnOlderBuild):
         engine, store = self.engine, self.engine.store
         state = engine.snapshot()
         self.assertEqual(contract.validate_state(state), [])
-        self.assertEqual({account["provider"] for account in state["accounts"]}, set(THREE))
+        self.assertEqual({account["provider"] for account in state["accounts"]}, set(CLIENTS))
         self.assertEqual([(row["id"], row["label"]) for row in store.accounts()], self.before)
-        self.assertEqual(sorted(state["providers"]), sorted(THREE))
-        self.assertEqual(sorted(engine._counts), sorted(THREE))
+        self.assertEqual(sorted(state["providers"]), sorted(CLIENTS))
+        self.assertEqual(sorted(engine._counts), sorted(CLIENTS))
         self.assertIsNone(store.account(self.key))
         self.assertIsNone(store.find("claude", self.row["accounts"][0][2]))
         self.assertNotIn(self.key, {alert["account"] for alert in store.alerts(include_dismissed=True)})
@@ -235,7 +235,7 @@ class HiddenAccountTest(LeftByAnOlderBuild):
             with self.subTest(action=name, body=body):
                 with self.assertRaises(DeckError) as refused:
                     self.engine.action(name, {"provider": "claude", **body})
-                self.assertEqual(str(refused.exception), "Choose Claude Code, Codex or Muse.")
+                self.assertEqual(str(refused.exception), "Choose Claude Code, Codex, Muse or Antigravity.")
         with self.assertRaises(ValueError):
             self.engine.store.save_account("claude", str(uuid.uuid4()), "A new one")
         self.assertIsNone(self.engine.login)
@@ -262,6 +262,7 @@ class HiddenAccountTest(LeftByAnOlderBuild):
             self.close_codex()
             self.act("codex", "switch", self.add_codex_account())
             self.act("muse", "switch", self.spare("muse")["id"])
+            self.act("antigravity", "switch", self.spare("antigravity")["id"])
             self.engine.action("remove", {"id": self.spare("claude_cli")["id"]})
             self.assertTrue(self.engine.runner.wait(30))
             self.engine.snapshot()
@@ -287,11 +288,11 @@ class HiddenAccountTest(LeftByAnOlderBuild):
         self.assertEqual(self.vault.get(self.key, 1)["cookies"], "synthetic cookies, the older copy")
         self.assertEqual(self.vault.get("deferred-desktop-" + self.key)["portable"]["cookies"], "synthetic cookies from the PC")
 
-    def test_the_menu_bar_has_a_switch_menu_for_three_clients(self):
+    def test_the_menu_bar_has_a_switch_menu_for_all_clients(self):
         state = self.engine.snapshot()
         items, _targets = menubar.menu_model(state, self.engine.clock(), start_on_login=None)
         self.assertEqual([item.text for item in items if item.submenu],
-                         ["Switch Claude Code (terminal) To", "Switch Codex To", "Switch Muse To"])
+                         ["Switch Claude Code (terminal) To", "Switch Codex To", "Switch Muse To", "Switch Antigravity To"])
         self.assertNotIn("Desk One", str(items))
 
 

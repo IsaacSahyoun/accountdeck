@@ -7,7 +7,7 @@ whatever Muse has signed in at that moment, then writes the outgoing account's n
 
 Add Account runs `muse login` in a private folder with TBH_CREDENTIAL_BACKEND=file, so the new sign-in lands
 in a file AccountDeck can save, and the signed-in account and Muse's Keychain item stay as they are."""
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 import secrets
@@ -16,10 +16,9 @@ import time
 import urllib.parse
 
 from . import readings, recovery
-from .contract import UNSAVED_IDS
 from .core import DeckError, atomic_write, is_frozen, json_bytes
 from .engine import muse_consumers
-from .file_switch import FileSwitch
+from .file_switch import FileSwitch, hold_provider_reads, provider_reads_held
 from .platform import facts_mac
 from .procs import DEVNULL, PIPE, ProcessSet
 from .providers.muse import FILE_BACKEND, LoginOutput, Muse, cleared_env, identity_key, is_file_login
@@ -114,23 +113,11 @@ def plan_muse_switch(ctx, account=None, purpose="switch", *, ignore_op=None):
 
 
 def hold_reads(ctx, stack):
-    """Until `stack` closes, no Muse usage read runs: reads are paused, and one already running (it may be
-    rewriting the live auth.json) is waited for. Every Muse account's lock comes first and the scheduler's Muse
-    read lock last, the order a read takes them, so a save inside never waits on a read that waits on us."""
-    ctx.scheduler.pause("muse")
-    stack.callback(ctx.scheduler.resume_provider, "muse")
-    accounts = [row["id"] for row in ctx.store.accounts() if row["provider"] == "muse"] + [UNSAVED_IDS["muse"]]
-    for lock in [ctx.scheduler.account_lock(key) for key in accounts] + [ctx.scheduler.helper_lock("muse")]:
-        if not lock.acquire(timeout=ctx.timings.lock_wait):
-            raise DeckError(BUSY_READ, "busy")
-        stack.callback(lock.release)
+    hold_provider_reads(ctx, "muse", BUSY_READ, stack)
 
 
-@contextmanager
 def reads_held(ctx):
-    with ExitStack() as stack:
-        hold_reads(ctx, stack)
-        yield
+    return provider_reads_held(ctx, "muse", BUSY_READ)
 
 
 def login_file(ctx) -> recovery.FileLogin:

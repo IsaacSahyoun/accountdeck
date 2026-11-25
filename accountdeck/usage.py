@@ -330,6 +330,77 @@ def fill_unreported(usage, previous):
             "windows": windows, "raw_windows": list(raw.values())}
 
 
+_AGY_BUCKETS = {
+    "gemini-5h": ("session", "5-hour", "5h", None, SESSION_MINUTES),
+    "gemini-weekly": ("weekly", "Weekly", "7d", None, WEEKLY_MINUTES),
+    "3p-5h": ("model", "Claude & GPT 5-hour", "3P 5h", "Claude & GPT", SESSION_MINUTES),
+    "3p-weekly": ("model", "Claude & GPT weekly", "3P 7d", "Claude & GPT", WEEKLY_MINUTES),
+}
+
+
+def _agy_shape(bid, span_name, group_name, used):
+    if bid in _AGY_BUCKETS:
+        return _AGY_BUCKETS[bid]
+    minutes = (SESSION_MINUTES if span_name == "5h" or bid.endswith("-5h")
+               else WEEKLY_MINUTES if span_name == "weekly" or bid.endswith("-weekly") else None)
+    slot = "secondary" if minutes == WEEKLY_MINUTES else "primary"
+    span_lbl, span_short = _span_label(minutes, slot), _span_short(minutes, slot)
+    name = group_name or title(bid)
+    kind = "model" if used is not None else "other"
+    return (kind, f"{name} {span_lbl[0].lower()}{span_lbl[1:]}", f"{name} {span_short}",
+            name if kind == "model" else None, minutes)
+
+
+def antigravity_usage(data, *, now=None):
+    """`agy --print /usage --output-format json`: `command.data.groups[].buckets[]`, each with
+    `id`, `window` ("5h" | "weekly"), `remaining_fraction` (0..1), `reset_time` (ISO-8601),
+    and optional `disabled`. Sentinel epoch reset times (`<= 0`) mean the window has not started."""
+    command = data.get("command") if isinstance(data, dict) else None
+    inner = command.get("data") if isinstance(command, dict) and isinstance(command.get("data"), dict) else data
+    groups = inner.get("groups") if isinstance(inner, dict) and isinstance(inner.get("groups"), list) else []
+    windows, raw = [], []
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        group_name = _text(group.get("name")) or ""
+        for bucket in group.get("buckets") or ():
+            if not isinstance(bucket, dict):
+                continue
+            bid = _text(bucket.get("id"))
+            if not bid:
+                continue
+            remaining = _float(bucket.get("remaining_fraction"))
+            used = None if remaining is None else round(max(0.0, min(100.0, (1.0 - remaining) * 100.0)), 2)
+            reset = timestamp(bucket.get("reset_time"))
+            if reset is not None and reset <= 0:
+                reset = None
+            wid = f"antigravity:{bid}"
+            raw.append({"key": wid, "used": used, "reset": reset})
+            disabled = bucket.get("disabled") is True
+            if used is None and disabled:
+                continue
+            kind, label, short, model, minutes = _agy_shape(bid, _text(bucket.get("window")) or "", group_name, used)
+            scope = None if kind in ("session", "weekly") else (model or group_name or bid)
+            win = _window(wid, kind, label, short, model, minutes, used, reset, group=group_name or None, scope=scope)
+            if disabled:
+                win["blocked"] = "disabled"
+            windows.append(win)
+    now = time.time() if now is None else now
+    return {"checked": now, "windows": _shown(windows), "raw_windows": raw,
+            "credits": [], "reset_credits": [], "tokens": None}
+
+
+def antigravity_plan(doc):
+    """Short plan label from an Antigravity StoredToken (`user_tier`), e.g. 'Google AI Pro' -> 'Pro'."""
+    tier = _text(doc.get("user_tier")) if isinstance(doc, dict) else None
+    if not tier:
+        return ""
+    for prefix in ("Google AI ", "Google One AI ", "Antigravity "):
+        if tier.lower().startswith(prefix.lower()):
+            tier = tier[len(prefix):].strip()
+    return tier or ""
+
+
 def muse_plan(data):
     """A short plan name from `muse usage --json`'s tier ("Muse Code Max Usage" → "Max"); "" when absent."""
     allowance = data.get("allowance") if isinstance(data, dict) and isinstance(data.get("allowance"), dict) else {}

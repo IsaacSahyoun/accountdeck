@@ -38,8 +38,9 @@ from .procs import FakeProcessController, filetime, is_test_owned_path
 from .providers.claude_cli import ClaudeCLI, object_file, profile as cli_profile
 from .providers.errors import ProviderError
 from .switch_cli import CLISwitch
-from .providers.fake import FakeCodex, FakeMuse, FakeStatusSource, Timeline, build_fake_home, test_cipher
-from .usage import claude_usage, codex_usage, muse_usage
+from .providers.fake import (FakeAntigravity, FakeCodex, FakeMuse, FakeStatusSource, Timeline,
+                             build_fake_home, test_cipher)
+from .usage import antigravity_usage, claude_usage, codex_usage, muse_usage
 
 __all__ = ["DemoClock", "DemoProcesses", "build_demo", "SCENARIOS"]
 
@@ -53,7 +54,9 @@ OUTAGE_S = 600.0                # the `outage` scenario's incident ends after th
 HISTORY_OFFSETS = (1800, 3600, 2 * 3600, 6 * 3600, 12 * 3600, 86400, 2 * 86400, 3 * 86400)
 DEFAULT_WINDOWS = {"claude_cli": (("seven_day", 20.0, 400000.0),),
                    "codex": (("codex:primary", 10.0, 10000.0), ("codex:secondary", 15.0, 300000.0)),
-                   "muse": (("muse:window", 8.0, 10000.0), ("muse:weekly", 20.0, 300000.0))}
+                   "muse": (("muse:window", 8.0, 10000.0), ("muse:weekly", 20.0, 300000.0)),
+                   "antigravity": (("antigravity:gemini-5h", 10.0, 10000.0),
+                                   ("antigravity:gemini-weekly", 20.0, 300000.0))}
 
 
 class DemoClock:
@@ -102,6 +105,15 @@ class DemoMuse(FakeMuse):
         if self.gate is not None:
             self.gate.wait()
         return super()._run_usage(config_home, file_mode=file_mode, isolated=isolated)
+
+
+class DemoAntigravity(FakeAntigravity):
+    gate = None
+
+    def _run_usage(self, home, *, isolated):
+        if self.gate is not None:
+            self.gate.wait()
+        return super()._run_usage(home, isolated=isolated)
 
 
 class DemoCLI(ClaudeCLI):
@@ -183,9 +195,11 @@ def _iso(when):
 
 
 def _minutes(key):
-    if key in ("codex:primary", "muse:window"):
+    if key in ("codex:primary", "muse:window", "antigravity:gemini-5h"):
         return 300
-    return 10080 if key.startswith("seven_day") or key in ("codex:secondary", "muse:weekly") else None
+    if key.startswith("seven_day") or key in ("codex:secondary", "muse:weekly", "antigravity:gemini-weekly"):
+        return 10080
+    return None
 
 
 def _windows(account, provider, base):
@@ -245,15 +259,35 @@ def _muse_payload(windows, account=None):
     return {"allowance": allowance, "source": "mint"}
 
 
+def _antigravity_payload(windows, account=None):
+    """What `agy --print /usage --output-format json` prints for these windows."""
+    by_key = {w["key"]: w for w in windows}
+    buckets = []
+    for key, bid, win in (("antigravity:gemini-5h", "gemini-5h", "5h"),
+                          ("antigravity:gemini-weekly", "gemini-weekly", "weekly")):
+        if key in by_key:
+            w = by_key[key]
+            used = 0.0 if w["used"] is None else float(w["used"])
+            buckets.append({
+                "id": bid, "window": win,
+                "remaining_fraction": round(max(0.0, min(1.0, (100.0 - used) / 100.0)), 4),
+                "reset_time": 0 if w["reset"] is None else int(w["reset"]),
+                "disabled": False,
+            })
+    return {"command": {"name": "usage", "data": {"groups": [{"name": "Gemini", "buckets": buckets}]}}}
+
+
 def _payload(provider, windows, account=None):
     if provider == "muse":
         return _muse_payload(windows, account)
+    if provider == "antigravity":
+        return _antigravity_payload(windows, account)
     return _codex_payload(windows, account) if provider == "codex" else _claude_payload(
         windows, () if account is None else account["credits"])
 
 
 def _usage(provider, payload, now):
-    parse = {"codex": codex_usage, "muse": muse_usage}.get(provider, claude_usage)
+    parse = {"codex": codex_usage, "muse": muse_usage, "antigravity": antigravity_usage}.get(provider, claude_usage)
     return parse(payload, now=now)
 
 
@@ -267,7 +301,7 @@ def _rolling(provider, account, base, windows):
             continue
         late = w["reset"] <= base
         offset = LATE_REFILL if late else w["reset"] - base + REFILL_LAG
-        if provider in ("codex", "muse"):
+        if provider in ("codex", "muse", "antigravity"):
             after = {"used": 0.0, "reset": max(w["reset"], base + offset) + minutes * 60}
         else:
             after = {"used": min(w["used"] or 0.0, 3.0), "reset": w["reset"] + minutes * 60}
@@ -395,8 +429,9 @@ class _Builder:
         self.paths = Paths.synthetic(Path(root))
         self.spec = fixtures.example_state(scenario, self.base)
         self.accounts = self.spec["accounts"]
-        # spec id -> the account's identity (a Muse account's is its email)
-        self.ids = {a["id"]: a["email"].casefold() if a["provider"] == "muse" else self._uuid(a["id"]) for a in self.accounts}
+        # spec id -> the account's identity (Muse and Antigravity use email)
+        self.ids = {a["id"]: a["email"].casefold() if a["provider"] in ("muse", "antigravity") else self._uuid(a["id"])
+                    for a in self.accounts}
         self.keys = {}                                                         # spec id -> the saved account's id
 
     # -- identities --
@@ -409,28 +444,30 @@ class _Builder:
     def _active(self, provider):
         return next((a for a in self.accounts if a["provider"] == provider and a["active"]), None)
 
-    def _home(self, codex=None, muse=None):
+    def _home(self, codex=None, muse=None, antigravity=None, antigravity_tier="Pro"):
         codex = codex or self._uuid("spare-codex")
         return build_fake_home(self.paths, codex_identity=codex, now=self.base, codex_exp_offset=9 * 86400,
-                               muse_email=muse, muse_storage=None)
+                               muse_email=muse, muse_storage=None, antigravity_email=antigravity,
+                               antigravity_tier=antigravity_tier)
 
     # -- the world --
     def build(self):
         diagnostics.setup(self.paths)
         signed_in = {p: (self.ids[a["id"]] if (a := self._active(p)) else None) for p in fixtures.PROVIDERS}
         if any(signed_in.values()):
-            self._home(signed_in["codex"], signed_in["muse"])
+            self._home(signed_in["codex"], signed_in["muse"], signed_in["antigravity"])
         if self.scenario == "first-run":
             self._sign_out(signed_in)          # nothing is seeded, so sign out what the scenario has no account for
         self.gate = None if self.inline or self.scenario != "loading" else _Gate(self.clock, self.base + LOADING_S)
-        codex, cli, muse = self._providers()
+        codex, cli, muse, antigravity = self._providers()
         self.procs = self._machine()
         if self._active("claude_cli"):
             self._cli_live(self._active("claude_cli"))
         # `read-only`: another AccountDeck 2 holds the owner lock, so this one only shows usage.
         owner_lock = _OtherOwner() if self.scenario == "read-only" else None
         engine = Engine(self.paths, owner_lock=owner_lock,
-                        providers={"codex": codex, "claude_cli": cli, "muse": muse}, procs=self.procs,
+                        providers={"codex": codex, "claude_cli": cli, "muse": muse, "antigravity": antigravity},
+                        procs=self.procs,
                         vault=Vault(self.paths.data_dir / "vault", protect=test_cipher),
                         status_sources=self._status_sources(), clock=self.clock, start=False, inline=self.inline,
                         mode="demo")
@@ -459,7 +496,7 @@ class _Builder:
 
     # -- providers and scripts --
     def _providers(self):
-        codex_scripts, cli_scripts, muse_scripts = {}, {}, {}
+        codex_scripts, cli_scripts, muse_scripts, agy_scripts = {}, {}, {}, {}
         for a in self.accounts:
             identity, provider = self.ids[a["id"]], a["provider"]
             windows = _windows(a, provider, self.base)
@@ -472,11 +509,12 @@ class _Builder:
                     script.sort(key=lambda entry: entry[0])
                 cli_scripts[a["id"]] = script
                 continue
-            {"codex": codex_scripts, "muse": muse_scripts}[provider][identity] = script
+            {"codex": codex_scripts, "muse": muse_scripts, "antigravity": agy_scripts}[provider][identity] = script
         codex = DemoCodex(self.paths, scripts=codex_scripts, now=self.clock)
         muse = DemoMuse(self.paths, scripts=muse_scripts, now=self.clock)
-        codex.gate = muse.gate = self.gate
-        return codex, DemoCLI(self.paths, cli_scripts, self.clock, self.ids), muse
+        antigravity = DemoAntigravity(self.paths, scripts=agy_scripts, now=self.clock)
+        codex.gate = muse.gate = antigravity.gate = self.gate
+        return codex, DemoCLI(self.paths, cli_scripts, self.clock, self.ids), muse, antigravity
 
     def _cli_profile(self, account):
         key = account["id"]
@@ -514,12 +552,14 @@ class _Builder:
             parent = procs.add_row(name, path=f"/System/Applications/Utilities/{name}.app/Contents/MacOS/{name}")
             row = procs.add_codex(kinds[c["kind"]], parent=parent.pid)
             procs.age(row.pid, c["started"])
-        kinds = {"tui": "muse_session", "app_server_child": "muse_host"}
-        for c in self.spec["providers"]["muse"]["running"]["consumers"]:
-            name = c["parent"] or "Terminal"
-            parent = procs.add_row(name, path=f"/System/Applications/Utilities/{name}.app/Contents/MacOS/{name}")
-            row = procs.add_muse(kinds[c["kind"]], parent=parent.pid)
-            procs.age(row.pid, c["started"])
+        for provider, add, kind_map in (
+                ("muse", procs.add_muse, {"tui": "muse_session", "app_server_child": "muse_host"}),
+                ("antigravity", procs.add_antigravity, {"tui": "agy_session", "app_server_child": "agy_host"})):
+            for c in self.spec["providers"][provider]["running"]["consumers"]:
+                name = c["parent"] or "Terminal"
+                parent = procs.add_row(name, path=f"/System/Applications/Utilities/{name}.app/Contents/MacOS/{name}")
+                row = add(kind_map[c["kind"]], parent=parent.pid)
+                procs.age(row.pid, c["started"])
         return procs
 
     # -- seeding the saved accounts --
@@ -534,13 +574,18 @@ class _Builder:
                 self.keys[a["id"]] = engine.cli.save(profile, source="demo")
                 continue
             if a["active"]:
-                self._home(signed_in["codex"], signed_in["muse"])
+                self._home(signed_in["codex"], signed_in["muse"], signed_in["antigravity"],
+                           antigravity_tier=a.get("plan") or "Pro")
             else:
                 self._home(self.ids[a["id"]] if provider == "codex" else None,
-                           a["email"] if provider == "muse" else None)
+                           a["email"] if provider == "muse" else None,
+                           a["email"] if provider == "antigravity" else None,
+                           antigravity_tier=a.get("plan") or "Pro")
             self.keys[a["id"]] = engine.accounts.capture(provider, label=a["label"])
         if any(signed_in.values()):
-            self._home(signed_in["codex"], signed_in["muse"])
+            active_agy = self._active("antigravity")
+            self._home(signed_in["codex"], signed_in["muse"], signed_in["antigravity"],
+                       antigravity_tier=(active_agy or {}).get("plan") or "Pro")
         self._sign_out(signed_in)
         if self._active("claude_cli"):
             self._cli_live(self._active("claude_cli"))
@@ -557,6 +602,8 @@ class _Builder:
                 (Path(self.paths.codex_home) / "auth.json").unlink(missing_ok=True)
             if signed_in["muse"] is None:
                 (Path(self.paths.muse_config) / "auth.json").unlink(missing_ok=True)
+            if signed_in["antigravity"] is None:
+                (Path(self.paths.antigravity_config) / "antigravity-oauth-token").unlink(missing_ok=True)
 
     def _state(self, engine, key, a):
         """Gives a saved account the reading, history, credential and error its scenario shows."""

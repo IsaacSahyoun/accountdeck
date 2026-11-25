@@ -1,11 +1,12 @@
 """The switch of a client that keeps its whole login in one file and is closed while that file is replaced
 (Codex, Muse). The frame and every check the two share are here; switch_codex and switch_muse add what only
 their client needs."""
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 import time
 
 from . import recovery, waiting
+from .contract import UNSAVED_IDS
 from .core import DeckError, FileTransaction, is_frozen
 from .diagnostics import Manifest
 from .operations import Operation
@@ -22,10 +23,28 @@ def hold_checks(ctx, provider, client, stack):
             stack.callback(lock.release)
 
 
+def hold_provider_reads(ctx, provider, busy_message, stack):
+    """Pause `provider` reads and acquire every account lock (including its unsaved id) plus its helper lock."""
+    ctx.scheduler.pause(provider)
+    stack.callback(ctx.scheduler.resume_provider, provider)
+    accounts = [row["id"] for row in ctx.store.accounts() if row["provider"] == provider] + [UNSAVED_IDS[provider]]
+    for lock in [ctx.scheduler.account_lock(key) for key in accounts] + [ctx.scheduler.helper_lock(provider)]:
+        if not lock.acquire(timeout=ctx.timings.lock_wait):
+            raise DeckError(busy_message, "busy")
+        stack.callback(lock.release)
+
+
+@contextmanager
+def provider_reads_held(ctx, provider, busy_message):
+    with ExitStack() as stack:
+        hold_provider_reads(ctx, provider, busy_message, stack)
+        yield
+
+
 class FileSwitch(Operation):
     """A subclass gives `client`, `adapter`, `login_file()` and the steps `wait`, `save` and `verify`; it may
-    give `renew` and `afterwards`."""
-    client = None           # the client's name as the user reads it: "Codex", "Muse"
+    give `renew`, `afterwards`, and `settle_tx`."""
+    client = None           # the client's name as the user reads it: "Codex", "Muse", "Antigravity"
     adapter = None          # its provider adapter: active_identity(), restore(profile, tx)
 
     def __init__(self, ctx, claimed, target):
@@ -34,6 +53,9 @@ class FileSwitch(Operation):
                          steps=(("wait", f"Waiting for {self.client} sessions"), ("save", "Saving the current sign-in"),
                                 ("restore", "Restoring the selected sign-in"), ("verify", "Checking the sign-in")))
         self.ctx, self.claimed, self.target, self.tx = ctx, claimed, target, None
+
+    def settle_tx(self, tx):
+        return recovery.put_back(self.ctx, tx, self.login_file())
 
     def run(self):
         ctx, name = self.ctx, self.client
@@ -60,7 +82,7 @@ class FileSwitch(Operation):
                         outcome = "success"
                 except BaseException:
                     # While the client runs again the record stays open: Recover puts it right once it is closed.
-                    recovery.after_failure(self.tx, lambda tx: recovery.put_back(ctx, tx, self.login_file()))
+                    recovery.after_failure(self.tx, self.settle_tx)
                     raise
         finally:
             self.afterwards()

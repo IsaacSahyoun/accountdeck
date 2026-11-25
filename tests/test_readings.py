@@ -2871,8 +2871,8 @@ BROKEN = {
 SAID = {
     'no label': ["accounts[36]: missing 'label'"],
     'a number for a label': ['accounts[36].label: must be a non-empty string, got 5'],
-    'an unknown client': ["accounts[36].provider: 'gemini' is not one of codex, claude_cli, muse"],
-    'a client this version no longer has': ["accounts[36].provider: 'claude' is not one of codex, claude_cli, muse"],
+    'an unknown client': ["accounts[36].provider: 'gemini' is not one of codex, claude_cli, muse, antigravity"],
+    'a client this version no longer has': ["accounts[36].provider: 'claude' is not one of codex, claude_cli, muse, antigravity"],
     'a word for a flag': ["accounts[36].active: must be true or false, got 'yes'"],
     'a terminal account without its health': ["accounts[1]: missing 'health'", 'providers.claude_cli.autoswitch.next_up: must list every terminal account once'],
     "another computer's account marked switchable": ['accounts[36].switchable: must be false for an account another computer owns'],
@@ -2883,7 +2883,7 @@ SAID = {
     'a credential state only Claude Desktop had': ["accounts[36].credential.state: 'web_only' is not one of live, fresh, expired, reauth_required, access_expired, unknown"],
     'an error without its fields': ["accounts[36].error: missing 'message'", "accounts[36].error: missing 'since'", "accounts[36].error: missing 'outage'"],
     'a trend out of order': ['accounts[36].trend: points must be in time order and not in the future'],
-    'an unsaved id on a saved account': ["accounts[36]: only 'unsaved-codex' / 'unsaved-muse' may be unsaved, and they are active and not switchable"],
+    'an unsaved id on a saved account': ["accounts[36]: only 'unsaved-codex' / 'unsaved-muse' / 'unsaved-antigravity' may be unsaved, and they are active and not switchable"],
     'the wrong age': ["accounts[36].age_tier: must be 'fresh' for a reading 367s old"],
     'stale without an old reading': ["accounts[36].stale: must be true exactly when age_tier is 'stale'"],
     'windows without a reading': ['accounts[36].age_tier: must be None for a reading never taken', 'accounts[36].windows: an account without a reading has no windows'],
@@ -2927,8 +2927,8 @@ def picks(state):
 
 # The picks since Claude dropped its 5-hour limit (2026-11-13): the weekly limit is an account's room.
 PICKS = {
-    'terminal': ['claude_cli cli_gamma ok Most headroom (80% left) and a fresh reading | cli_gamma cli_beta cli_delta cli_alpha', 'muse acc_m2 ok Most headroom (88% left) and a fresh reading | acc_m2 acc_m1'],
-    'typical': ['claude_cli cli_gamma ok Most headroom (80% left) and a fresh reading | cli_gamma cli_beta cli_alpha cli_delta', 'muse acc_m2 ok Most headroom (88% left) and a fresh reading | acc_m2 acc_m1'],
+    'terminal': ['claude_cli cli_gamma ok Most headroom (80% left) and a fresh reading | cli_gamma cli_beta cli_delta cli_alpha', 'muse acc_m2 ok Most headroom (88% left) and a fresh reading | acc_m2 acc_m1', 'antigravity acc_a2 ok Most headroom (86% left) and a fresh reading | acc_a2 acc_a1'],
+    'typical': ['claude_cli cli_gamma ok Most headroom (80% left) and a fresh reading | cli_gamma cli_beta cli_alpha cli_delta', 'muse acc_m2 ok Most headroom (88% left) and a fresh reading | acc_m2 acc_m1', 'antigravity acc_a2 ok Most headroom (86% left) and a fresh reading | acc_a2 acc_a1'],
     'resets-soon': ['claude_cli cli_epsilon ok Most headroom (70% left) and a fresh reading | cli_epsilon cli_gamma cli_beta cli_delta'],
     'refilled': ["claude_cli cli_alpha ok You're on the best account | cli_alpha cli_gamma cli_beta"],
     'not-started': ['claude_cli cli_beta ok Most headroom (100% left) and a fresh reading | cli_beta cli_gamma cli_alpha'],

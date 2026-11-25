@@ -27,7 +27,7 @@ from . import diagnostics
 from .core import OPEN_STATUSES, DeckError, FileTransaction, atomic_write, json_bytes, recover_transactions
 
 WAIT_CODES = ("busy", "read_only")        # the user can lift these and press Recover again; nothing changed
-NAMES = {"claude_cli": "Claude Code", "codex": "Codex", "muse": "Muse"}
+NAMES = {"claude_cli": "Claude Code", "codex": "Codex", "muse": "Muse", "antigravity": "Antigravity"}
 KEPT = "The record stays encrypted in AccountDeck's data folder for 30 days."
 UNREADABLE = ("AccountDeck could not read the record of an interrupted switch, so it set the record aside and "
               f"cleared it. {KEPT} Nothing in your apps was changed: open each one and check it shows the "

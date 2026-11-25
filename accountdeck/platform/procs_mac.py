@@ -32,10 +32,10 @@ import uuid
 from .. import config, diagnostics
 from ..core import DeckError
 from ..procs import (
-    CHANGED_MESSAGE, CMDLINE_NAMES, CODEX_APP_BUNDLE_IDS, DAEMON_EXIT_WAIT, DAEMON_START_WAIT, DAEMON_STOP_MARGIN,
-    DEVNULL, INSPECTED_NAMES, KINDS, MUSE_KINDS, REMEMBERED_LIMIT, SAFE_MODE_MESSAGE, ConsentToken,
-    ProcessController, ProcessInfo, _check_spawn_target, _family_attribution, _is_owned_pid, _is_registered,
-    _log, _refusal, filetime, is_code_child_path, is_test_owned_path, process_name, with_kinds)
+    AGY_KINDS, CHANGED_MESSAGE, CMDLINE_NAMES, CODEX_APP_BUNDLE_IDS, DAEMON_EXIT_WAIT, DAEMON_START_WAIT,
+    DAEMON_STOP_MARGIN, DEVNULL, INSPECTED_NAMES, KINDS, MUSE_KINDS, REMEMBERED_LIMIT, SAFE_MODE_MESSAGE,
+    ConsentToken, ProcessController, ProcessInfo, _check_spawn_target, _family_attribution, _is_owned_pid,
+    _is_registered, _log, _refusal, filetime, is_code_child_path, is_test_owned_path, process_name, with_kinds)
 from . import libproc
 from .libproc import OS_ERROR, bundle_family, valid_pid
 
@@ -163,10 +163,12 @@ class MacProcessController(ProcessController):
         engine takes one every few seconds."""
         counts = {kind: sum(row.kind == kind for row in rows) for kind in KINDS}
         summary = (sum(counts[kind] for kind in KINDS if kind.startswith("codex")),
-                   sum(counts[kind] for kind in MUSE_KINDS))
+                   sum(counts[kind] for kind in MUSE_KINDS),
+                   sum(counts[kind] for kind in AGY_KINDS))
         level = "debug" if summary == self._logged_counts and ms < SNAPSHOT_SLOW_MS else "info"
         self._logged_counts = summary
-        diagnostics.log("proc.snapshot", level, codex=summary[0], muse=summary[1], ms=round(ms, 1))
+        diagnostics.log("proc.snapshot", level, codex=summary[0], muse=summary[1], antigravity=summary[2],
+                        ms=round(ms, 1))
 
     def creation_time(self, pid: int) -> int | None:
         return libproc.creation_time(pid)
@@ -403,6 +405,13 @@ class MacProcessController(ProcessController):
             self._require_test_path("launch_claude_cli", path)
         return self.open_terminal_command([claude_exe], cwd=cwd, env={"CLAUDE_CONFIG_DIR": str(config_dir)},
                                           unset=CLI_AUTH_VARIABLES, require=(config_dir,))
+
+    def launch_antigravity_login(self, agy_exe, home, cwd, *, env, remove_env):
+        """Opens Antigravity CLI in a new Terminal.app window isolated to `home` (SSH_TTY forces file
+        storage inside `home`, leaving the user's Keychain and active login untouched)."""
+        for path in (agy_exe, home, cwd):
+            self._require_test_path("launch_antigravity_login", path)
+        return self.open_terminal_command([agy_exe], cwd=cwd, env=env, unset=remove_env, require=(home,))
 
     def find_claude_cli(self):
         """Claude Code on PATH, else `~/.local/bin/claude` (the native installer's place, which a

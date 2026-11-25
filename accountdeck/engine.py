@@ -36,6 +36,7 @@ from .diagnostics import Manifest
 from .operations import TERMINAL_PHASES, Operation, OperationRunner
 from .procs import ProcessSet, get_controller, unix_time
 from .providers import make_providers
+from .providers.antigravity import Antigravity
 from .providers.claude_cli import ClaudeCLI
 from .providers.muse import Muse
 from .providers.status import ObservedStatus, StatuspageStatus, StatuspageSummary
@@ -62,6 +63,7 @@ DEAD_CREDENTIALS = frozenset({"reauth_required", "access_expired"})   # the acti
 MANIFEST_ID = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
 CONSUMER_KINDS = {"codex_tui": "tui", "codex_app_server_child": "app_server_child", "codex_desktop": "desktop"}
 MUSE_CONSUMER_KINDS = {"muse_session": "tui", "muse_host": "app_server_child"}    # a terminal session, `muse serve`
+AGY_CONSUMER_KINDS = {"agy_session": "tui", "agy_host": "app_server_child"}       # a terminal session, `agy acp`/`mic-serve`
 SETUP_MESSAGE = ("Settings, local MCP definitions, skills, plugins and project files stay shared. "
                  "Hosted connectors may require sign-in on each account.")
 READ_ONLY_OTHER = ("Another AccountDeck 2 is managing your sign-ins",
@@ -90,7 +92,8 @@ class Machine:
     names: dict
     fingerprint: tuple
     taken: float                  # real monotonic time of the observation
-    muse: list = field(default_factory=list)     # Muse Code processes using the Muse login
+    muse: list = field(default_factory=list)            # Muse Code processes using the Muse login
+    antigravity: list = field(default_factory=list)     # Antigravity processes using the Antigravity login
 
     @staticmethod
     def empty():
@@ -131,6 +134,7 @@ class Engine:
         self.providers = dict(providers) if providers else make_providers(paths, procs=self.procs)
         self.providers.setdefault("claude_cli", ClaudeCLI(paths, clock=clock))
         self.providers.setdefault("muse", Muse(paths, self.procs))
+        self.providers.setdefault("antigravity", Antigravity(paths, self.procs))
         self.observed = {name: ObservedStatus(clock=clock) for name in self.providers}
         self.status_sources = self._default_sources() if status_sources is None else dict(status_sources)
         self.status_pages, self._status_due, self._status_busy = {}, {}, set()
@@ -227,7 +231,7 @@ class Engine:
         return result
 
     def roots(self):
-        return [self.paths.codex_home, self.paths.muse_config]
+        return [self.paths.codex_home, self.paths.muse_config, self.paths.antigravity_config]
 
     def _sweep_work(self):
         """Once at start, before any read: the helper folders a crash left behind are cleaned up
@@ -618,6 +622,7 @@ class Engine:
                 kinds = self.procs.classify(rows)
                 consumers = self.procs.codex_consumers(rows=rows)
                 muse = self.procs.muse_consumers(rows=rows)
+                antigravity = self.procs.antigravity_consumers(rows=rows)
             except DeckError as exc:
                 diagnostics.log("engine.observe_failed", lvl="warning", code=exc.code)
                 machine = Machine.empty()
@@ -625,10 +630,10 @@ class Engine:
                 diagnostics.log_exception("engine.observe_failed", exc)
                 machine = Machine.empty()
             else:
-                shown = (consumers, kinds["codex_daemon"], muse)
+                shown = (consumers, kinds["codex_daemon"], muse, antigravity)
                 machine = Machine(kinds, consumers, {row.pid: row.name for row in rows},
                                   tuple(ProcessSet.of(group).signature() for group in shown),
-                                  self.real_monotonic(), muse)
+                                  self.real_monotonic(), muse, antigravity)
             self._machine = machine
         if cached is not None and cached.fingerprint != machine.fingerprint:
             self.bump()
@@ -757,6 +762,8 @@ class Engine:
             return {"checked": now}
         if provider == "muse":
             return {"consumers": muse_consumers(machine.muse, machine.names), "checked": now}
+        if provider == "antigravity":
+            return {"consumers": antigravity_consumers(machine.antigravity, machine.names), "checked": now}
         consumers = [{"pid": row.pid, "kind": CONSUMER_KINDS[row.kind], "parent": machine.names.get(row.parent),
                       "started": unix_time(row.ctime)} for row in machine.consumers if row.kind in CONSUMER_KINDS]
         return {"consumers": consumers, "daemon": bool(kinds["codex_daemon"]), "desktop": bool(kinds["codex_desktop"]),
@@ -1113,6 +1120,12 @@ def muse_consumers(rows, names):
     """The contract consumers for Muse processes: a terminal session is "tui", `muse serve` "app_server_child"."""
     return [{"pid": row.pid, "kind": MUSE_CONSUMER_KINDS[row.kind], "parent": names.get(row.parent),
              "started": unix_time(row.ctime)} for row in rows if row.kind in MUSE_CONSUMER_KINDS]
+
+
+def antigravity_consumers(rows, names):
+    """The contract consumers for Antigravity processes: a terminal session is "tui", acp/serve "app_server_child"."""
+    return [{"pid": row.pid, "kind": AGY_CONSUMER_KINDS[row.kind], "parent": names.get(row.parent),
+             "started": unix_time(row.ctime)} for row in rows if row.kind in AGY_CONSUMER_KINDS]
 
 
 def banner(kind, title, message, *, actions=(), provider=None, link=None):

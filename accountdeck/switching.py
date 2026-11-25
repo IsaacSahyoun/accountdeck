@@ -45,6 +45,10 @@ class SwitchContext:
     def muse(self):
         return self.providers["muse"]
 
+    @property
+    def antigravity(self):
+        return self.providers["antigravity"]
+
 
 def context(engine) -> SwitchContext:
     return SwitchContext(engine, engine.paths, engine.procs, engine.providers, engine.vault, engine.store,
@@ -194,7 +198,7 @@ def dispatch(engine, name, body):
     """Hands a switch-family action to its provider's flow: the account's provider, the waiting sign-in's
     for finish/cancel-login, the interrupted transaction's for a recovery. An action that names no client,
     or one this build does not manage, is refused."""
-    from . import switch_cli, switch_codex, switch_muse
+    from . import switch_antigravity, switch_cli, switch_codex, switch_muse
     account = body.get("id")
     row = engine.store.account(account) if isinstance(account, str) else None
     provider = body.get("provider") or (row["provider"] if row else None)
@@ -208,17 +212,20 @@ def dispatch(engine, name, body):
         return switch_cli.dispatch(engine, name, body)
     if provider == "muse":
         return switch_muse.dispatch(engine, name, body)
+    if provider == "antigravity":
+        return switch_antigravity.dispatch(engine, name, body)
     if provider == "codex":
         return switch_codex.dispatch(engine, name, body)
-    raise DeckError("Choose Claude Code, Codex or Muse.", "invalid")
+    raise DeckError("Choose Claude Code, Codex, Muse or Antigravity.", "invalid")
 
 
 def _recovery_provider(engine):
-    """Whose interrupted switch a press of Recover settles: a terminal one first, then Codex and Muse; None
-    when nothing is pending. A client whose last press had to leave its record open (recovery.StillNeeded)
-    goes after the others, the one tried longest ago first, so no record keeps Recover from another client's.
-    A record nobody can read goes the terminal's way, which closes no app and sets it aside (recovery.press).
-    A record of a client this build does not manage is never in `engine.recovery` (recovery.pending)."""
+    """Whose interrupted switch a press of Recover settles: a terminal one first, then Codex, Muse and
+    Antigravity; None when nothing is pending. A client whose last press had to leave its record open
+    (recovery.StillNeeded) goes after the others, the one tried longest ago first, so no record keeps
+    Recover from another client's. A record nobody can read goes the terminal's way, which closes no app
+    and sets it aside (recovery.press). A record of a client this build does not manage is never in
+    `engine.recovery` (recovery.pending)."""
     found = set()
     for key in engine.recovery:
         try:
@@ -226,6 +233,6 @@ def _recovery_provider(engine):
         except DeckError:
             found.add("claude_cli")
     left = list(engine.recovery_left)
-    waiting = [provider for provider in ("claude_cli", "codex", "muse") if provider in found]
+    waiting = [provider for provider in ("claude_cli", "codex", "muse", "antigravity") if provider in found]
     waiting.sort(key=lambda provider: left.index(provider) if provider in left else -1)
     return waiting[0] if waiting else None

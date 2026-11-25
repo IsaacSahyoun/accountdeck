@@ -479,7 +479,7 @@ class ReviewFindingsTest(EngineCase):
         newest = json.loads(json.dumps(saved))
         newest["providers"]["meta"].update(refresh_token="main-renewed", expires_at=int(time.time()) + 7200)
         # stored the way a usage read stores a renewal: against the copy it renewed from
-        self.assertEqual(engine.accounts._put_muse(main["id"], newest, "probe", expected=saved), "accepted")
+        self.assertEqual(engine.accounts._put_rotating("muse", main["id"], newest, "probe", expected=saved), "accepted")
         engine.recovery = recover_transactions(engine.vault)
         plan = self.plan("recover")
         engine.action("recover", {"provider": "muse", "plan_id": plan["plan_id"], "consent": "now"})

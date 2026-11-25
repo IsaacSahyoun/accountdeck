@@ -48,9 +48,11 @@
 
   function planTitle(plan) {
     if (plan.provider === 'claude_cli' && plan.target) return fill(STRINGS.modal.switchTerminals, { label: mask(plan.target.label) });
-    const title = { codex: STRINGS.modal.switchCodex, muse: STRINGS.modal.switchMuse }[plan.provider];
+    const title = { codex: STRINGS.modal.switchCodex, muse: STRINGS.modal.switchMuse,
+      antigravity: STRINGS.modal.switchAntigravity }[plan.provider];
     if (plan.purpose === 'switch' && plan.target && title) return fill(title, { label: mask(plan.target.label) });
-    if (plan.provider === 'muse' && STRINGS.modal.purposeMuse[plan.purpose]) return STRINGS.modal.purposeMuse[plan.purpose];
+    const purposeMap = { muse: STRINGS.modal.purposeMuse, antigravity: STRINGS.modal.purposeAntigravity }[plan.provider];
+    if (purposeMap && purposeMap[plan.purpose]) return purposeMap[plan.purpose];
     return STRINGS.modal.purpose[plan.purpose] || STRINGS.modal.progressTitle;
   }
 
@@ -65,14 +67,17 @@
         el('p', { class: 'plan-target-meta', text: meta.filter(Boolean).join(' · ') })));
   }
 
-  /** A Codex session can be ended from here; a Muse one is never signalled (the switch waits for it). */
+  /** A Codex session can be ended from here; Muse and Antigravity sessions are never signalled. */
   function consumerRow(plan, consumer) {
-    const kinds = plan.provider === 'muse' ? STRINGS.modal.museConsumerKind : STRINGS.modal.consumerKind;
+    const kinds = { muse: STRINGS.modal.museConsumerKind,
+      antigravity: STRINGS.modal.antigravityConsumerKind }[plan.provider] || STRINGS.modal.consumerKind;
     const what = kinds[consumer.kind] || kinds.other;
     const parts = [what, consumer.parent ? fill(STRINGS.modal.consumerFrom, { parent: consumer.parent }) : null,
       fill(STRINGS.modal.consumerStarted, { clock: AD.model.clock(consumer.started, AD.app.clockNow()) })];
     return el('li', 'consumer', el('span', { text: parts.filter(Boolean).join(' · ') }),
-      plan.provider === 'muse' ? null : AD.dom.button(STRINGS.button.endCodex, () => confirmEnd(plan, consumer), { small: true }));
+      plan.provider === 'codex'
+        ? AD.dom.button(STRINGS.button.endCodex, () => confirmEnd(plan, consumer), { small: true })
+        : null);
   }
 
   function planBody(plan, options) {
@@ -86,8 +91,9 @@
     }
     const now = [];
     if (consumers.length) {
-      now.push(el('p', { text: fill(plan.provider === 'muse' ? STRINGS.modal.museConsumers : STRINGS.modal.consumers,
-        { n: consumers.length }) }));
+      const consumerCopy = { muse: STRINGS.modal.museConsumers,
+        antigravity: STRINGS.modal.antigravityConsumers }[plan.provider] || STRINGS.modal.consumers;
+      now.push(el('p', { text: fill(consumerCopy, { n: consumers.length }) }));
       now.push(el('ul', 'consumer-list', consumers.map((consumer) => consumerRow(plan, consumer))));
     }
     if (now.length) parts.push(section(STRINGS.modal.running, now));
@@ -409,9 +415,10 @@
       rel: 'noopener noreferrer', 'data-keep': 'login-open' }, STRINGS.login.open, AD.dom.svgIcon('external'));
   }
 
-  /** The title and lead text of a sign-in in progress: Muse's or Codex's. */
+  /** The title and lead text of a sign-in in progress: Antigravity's, Muse's or Codex's. */
   function loginText(login) {
     if (login.provider === 'muse') return [STRINGS.login.museTitle, STRINGS.login.muse];
+    if (login.provider === 'antigravity') return [STRINGS.login.antigravityTitle, STRINGS.login.antigravity];
     return [STRINGS.login.codexTitle, STRINGS.login.codex];
   }
 

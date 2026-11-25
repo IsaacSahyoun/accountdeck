@@ -147,12 +147,13 @@ class RefreshScheduler:
         self.inline = inline
         self._plans: dict[str, _Plan] = {}
         self._lock = threading.RLock()
-        self._helpers = {"codex": threading.Lock(), "muse": threading.Lock()}    # one helper process each
+        self._helpers = {"codex": threading.Lock(), "muse": threading.Lock(),
+                         "antigravity": threading.Lock()}    # one helper process each
         self._helper_reads = set()           # the clients with a helper read started and not yet finished
         self._pool = None if inline else ThreadPoolExecutor(workers, thread_name_prefix="ad2-refresh")
         self._paused = False
         self.locks = {}
-        self.provider_pause = {name: False for name in ("codex", "claude_cli", "muse")}
+        self.provider_pause = {name: False for name in ("codex", "claude_cli", "muse", "antigravity")}
 
     # ---- planning ----
     def _schedule(self, target: Target, plan: _Plan, after: float) -> None:

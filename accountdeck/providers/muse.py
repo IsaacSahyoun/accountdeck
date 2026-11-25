@@ -102,7 +102,7 @@ def expiry(profile):
 def unordered(profile):
     """Vault.put_guarded's freshness for Muse: none. expires_at says when an access token runs out, not which
     copy is newer (an early renewal can shorten it), so the signed-in file wins over its saved copy unless its
-    refresh token was already replaced (AccountService._put_muse), and a copy a usage read renewed wins only
+    refresh token was already replaced (AccountService._put_rotating), and a copy a usage read renewed wins only
     over the one it started from (put_guarded's `expected`)."""
     return None
 

@@ -12,8 +12,8 @@
   const { STRINGS, fill } = AD.format;
 
   const DEV_KINDS = new Set(['demo', 'safe_mode']);
-  // The page shows only Claude Code (terminal) accounts: banners that exist for Codex or Muse alone stay off it.
-  const offPage = (b) => b.provider === 'codex' || b.provider === 'muse';
+  // The page shows only Claude Code (terminal) accounts: banners for other apps alone stay off it.
+  const offPage = (b) => b.provider === 'codex' || b.provider === 'muse' || b.provider === 'antigravity';
   const LOOK = {
     outage: ['warning', 'warning'], degraded: ['warning', 'warning'], recovery: ['warning', 'warning'],
     paused: ['pause', 'info'], read_only: ['lock', 'warning'],

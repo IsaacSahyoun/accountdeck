@@ -530,7 +530,7 @@ class ScenariosDrawTest(DashboardTestCase):
                 self.assertEqual(sorted(shown), sorted(a["label"] for a in state["accounts"]))
                 self.assertEqual(self.browser.problems, [])
                 titles = self.browser.js("[...document.querySelectorAll('.section-title')].map((t) => t.textContent)")
-                self.assertEqual(titles, ["Claude Code", "Codex", "Muse Code"])
+                self.assertEqual(titles, ["Claude Code", "Codex", "Muse Code", "Antigravity"])
 
 
 class TerminalRowsTest(DashboardTestCase):
@@ -662,8 +662,8 @@ class OtherClientsRowsTest(DashboardTestCase):
         server = self.show(state)
         sections = "[...document.querySelectorAll('#other-accounts .other-provider')]"
         self.assertEqual(self.browser.js(f"{sections}.map((s) => s.querySelector('.empty-text').textContent.slice(0, 12))"),
-                         ["Sign in to C", "Use Add Acco"])
-        for index, provider in enumerate(("codex", "muse")):
+                         ["Sign in to C", "Use Add Acco", "Sign in to A"])
+        for index, provider in enumerate(("codex", "muse", "antigravity")):
             self.browser.click(button("Add Account", f"{sections}[{index}]"))
             self.browser.click(button("Save Current Account", f"{sections}[{index}]"))
             self.assertEqual(self.posted(server, 2 * index + 2)[-2:], [("switch-plan", {"provider": provider, "purpose": "add"}),
@@ -815,14 +815,14 @@ class ClaudeHasNoFiveHourLimitTest(DashboardTestCase):
     second for what the 2.0.0 build left saved."""
     SAYS_5_HOUR = """Object.fromEntries([['the cards', document.getElementById('overview')],
         ['claude_cli', document.getElementById('accounts')],
-        ...[...document.querySelectorAll('#other-accounts .other-provider')].map((part, n) => [['codex', 'muse'][n], part])]
+        ...[...document.querySelectorAll('#other-accounts .other-provider')].map((part, n) => [['codex', 'muse', 'antigravity'][n], part])]
         .map(([name, part]) => [name, part.innerText.includes('5-hour')]))"""
     CELLS = "[...document.querySelectorAll('#accounts .row:not(.is-blocked) .row-limits')].map((r) => r.children.length)"
 
     def test_only_codex_and_muse_show_a_5_hour_limit(self):
         self.show(fixtures.example_state("typical", now=time.time()))
         self.assertEqual(self.browser.js(self.SAYS_5_HOUR),
-                         {"the cards": False, "claude_cli": False, "codex": True, "muse": True})
+                         {"the cards": False, "claude_cli": False, "codex": True, "muse": True, "antigravity": True})
 
     def test_a_reading_the_shipped_version_saved_shows_no_5_hour_limit(self):
         # After an upgrade the page draws what 2.0.0 saved until each account is read again. The fourth
@@ -835,7 +835,7 @@ class ClaudeHasNoFiveHourLimitTest(DashboardTestCase):
         engine.sense_active()
         self.browser.open(serve(self, engine))
         self.assertEqual(self.browser.js(self.SAYS_5_HOUR),
-                         {"the cards": False, "claude_cli": False, "codex": True, "muse": True})
+                         {"the cards": False, "claude_cli": False, "codex": True, "muse": True, "antigravity": True})
         cells = self.browser.js(self.CELLS)
         self.assertEqual(sorted(set(cells)), [2], cells)
         card = self.browser.js("document.querySelector('#overview .ov-inuse').innerText")
@@ -928,20 +928,20 @@ class InUseCardTest(DashboardTestCase):
         self.assertEqual(card["limits"][0][2:], ["2% used", "Weekly: 2% used"])
 
 
-CLIENTS = ("claude_cli", "codex", "muse")
-APPS = {"claude_cli": "Claude Code", "codex": "Codex", "muse": "Muse Code"}
+CLIENTS = ("claude_cli", "codex", "muse", "antigravity")
+APPS = {"claude_cli": "Claude Code", "codex": "Codex", "muse": "Muse Code", "antigravity": "Antigravity"}
 METERS_SHOW = ("ready", "watch", "low", "critical")     # every other headline is words under the account's name
 
 
 class EveryClientRowsTest(DashboardTestCase):
-    """One row for all three clients: what a terminal row says and offers, the other clients' rows do too."""
+    """One row for all four clients: what a terminal row says and offers, the other clients' rows do too."""
 
     def setUp(self):
         self.state = fixtures.example_state("typical", now=time.time())
 
     def picked(self, accounts, provider):
-        """One saved row of a client: the account in use for Codex and Muse, another one for Claude Code."""
-        return next(a for a in accounts if a["provider"] == provider and a["active"] is (provider in ("codex", "muse")))
+        """One saved row of a client: the account in use for Codex, Muse and Antigravity, another one for Claude Code."""
+        return next(a for a in accounts if a["provider"] == provider and a["active"] is (provider in ("codex", "muse", "antigravity")))
 
     def rename(self, account, name):
         self.browser.click(more(account))
@@ -1045,14 +1045,14 @@ class EveryClientRowsTest(DashboardTestCase):
     def test_arrow_keys_and_return_work_in_every_list(self):
         server = self.show(self.state)
         lists = "[...document.querySelectorAll('ol.rows')]"
-        self.assertEqual(self.browser.js(f"{lists}.map((l) => [...l.children].filter((r) => r.tabIndex === 0).length)"), [1, 1, 1])
+        self.assertEqual(self.browser.js(f"{lists}.map((l) => [...l.children].filter((r) => r.tabIndex === 0).length)"), [1, 1, 1, 1])
         muse = [a for a in self.state["accounts"] if a["provider"] == "muse"]
         self.browser.js(f"{row(muse[0])}.focus()")
         self.browser.press("ArrowDown")
         self.assertEqual(self.browser.js("document.activeElement.dataset.id"), muse[1]["id"])
         self.browser.press("Enter")
         self.assertEqual(self.posted(server), [("switch-plan", {"id": muse[1]["id"]})])
-        self.assertEqual(self.browser.js(f"{lists}.map((l) => [...l.children].filter((r) => r.tabIndex === 0).length)"), [1, 1, 1])
+        self.assertEqual(self.browser.js(f"{lists}.map((l) => [...l.children].filter((r) => r.tabIndex === 0).length)"), [1, 1, 1, 1])
 
 
 class SettingsDrawTest(DashboardTestCase):

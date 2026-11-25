@@ -57,6 +57,7 @@ PLANS = {
     "blocked": "A blocker replaces the buttons",
     "add": "Add a Codex account (purpose add)",
     "muse-sessions": "Muse switch while a Muse session is open: wait for it to close",
+    "antigravity-sessions": "Antigravity switch while an Antigravity session is open: wait for it to close",
 }
 DEFAULT_SETTINGS = {
     "cli_autoswitch": True, "cli_threshold": 95, "cli_order": "soonest_reset", "cli_manual_order": [], "cli_early_switch": True,
@@ -78,9 +79,12 @@ _SHAPES = {
     "codex:secondary": ("weekly", "Weekly", "7d", None, 10080),
     "muse:window": ("session", "5-hour", "5h", None, 300),
     "muse:weekly": ("weekly", "Weekly", "7d", None, 10080),
+    "antigravity:gemini-5h": ("session", "5-hour", "5h", None, 300),
+    "antigravity:gemini-weekly": ("weekly", "Weekly", "7d", None, 10080),
 }
 _CODEX_IDS = {"five_hour": "codex:primary", "seven_day": "codex:secondary"}
 _MUSE_IDS = {"five_hour": "muse:window", "seven_day": "muse:weekly"}
+_AGY_IDS = {"five_hour": "antigravity:gemini-5h", "seven_day": "antigravity:gemini-weekly"}
 _CODENAMES = ("iguana_necktie", "nimbus_quill")
 _SAME = object()
 
@@ -115,6 +119,20 @@ def muse_accounts():
                   checked=-90, credential={"state": "live"}),
             _muse("acc_m2", "Muse side", [_w("five_hour", 0), _w("seven_day", 12, 480000)], checked=-700,
                   credential={"state": "fresh", "expires_in": 2400})]
+
+
+def _antigravity(aid, label, windows=(), **spec):
+    """An Antigravity account; scenarios name its windows five_hour/seven_day, usage.py ids them gemini-5h/weekly."""
+    email = f"{label.lower().replace(' ', '.')}@example.test"
+    return {"id": aid, "provider": "antigravity", "label": label, "email": email, "plan": spec.pop("plan", "Pro"),
+            "windows": [{**w, "id": _AGY_IDS[w["id"]]} for w in windows], **spec}
+
+
+def antigravity_accounts():
+    return [_antigravity("acc_a1", "Antigravity main", [_w("five_hour", 18, 8200), _w("seven_day", 42, 310000)],
+                         active=True, checked=-80, credential={"state": "live"}),
+            _antigravity("acc_a2", "Antigravity work", [_w("five_hour", 0), _w("seven_day", 14, 520000)],
+                         checked=-600, plan="Ultra", credential={"state": "fresh", "expires_in": 3000})]
 
 
 def terminal_accounts(scenario):
@@ -234,7 +252,8 @@ def _account(spec, now, pinned, tz, order):
 def _status(provider, now, level="ok", *, incident=None, since=None, source="statuspage", checked=-120):
     summary = {"ok": "All systems operational", "degraded": "Partially degraded service",
                "outage": "Major outage", "unknown": "Status not checked yet"}[level]
-    url = {"claude_cli": "https://status.claude.com", "codex": "https://status.openai.com", "muse": None}[provider]
+    url = {"claude_cli": "https://status.claude.com", "codex": "https://status.openai.com",
+           "muse": None, "antigravity": None}[provider]
     return {"level": level, "summary": summary, "source": source, "checked": _at(now, checked),
             "since": _at(now, since), "url": url, "incident": incident}
 
@@ -246,6 +265,11 @@ def _codex_running(now, consumers=True):
 
 def _muse_running(now, consumers=False):
     rows = [{"pid": 9301, "kind": "tui", "started": now - 1800, "parent": "Terminal"}] if consumers else []
+    return {"consumers": rows, "checked": now - 5}
+
+
+def _antigravity_running(now, consumers=False):
+    rows = [{"pid": 9401, "kind": "tui", "started": now - 1200, "parent": "Terminal"}] if consumers else []
     return {"consumers": rows, "checked": now - 5}
 
 
@@ -551,11 +575,11 @@ _SCENES = {
 
 def _scenario(name, now):
     """The raw pieces of one example state: the typical accounts and events as its scenario changes them. The
-    typical accounts are the terminal ones, Codex main and, where the scenario shows them, the Muse ones."""
+    typical accounts are the terminal ones, Codex main and, where the scenario shows them, Muse and Antigravity."""
     codex_credits = [{"label": "Codex credits", "balance": "0", "unlimited": False, "hasCredits": False}]
     spec = {"accounts": terminal_accounts(name) + [_codex_main(credits=codex_credits)], "events": _events(now)}
     if name in ("typical", "terminal"):
-        spec["accounts"] += muse_accounts()
+        spec["accounts"] += muse_accounts() + antigravity_accounts()
     _SCENES["typical" if name == "terminal" else name](spec, now)
     return spec
 
@@ -631,6 +655,10 @@ def example_state(scenario, now=BASE_NOW):
             "muse": {"status": status["muse"], "active": active["muse"],
                      "running": spec.get("muse_running") or _muse_running(now), "switching": switching["muse"],
                      "paused": settings["refresh_paused"] or switching["muse"]},
+            "antigravity": {"status": status["antigravity"], "active": active["antigravity"],
+                            "running": spec.get("antigravity_running") or _antigravity_running(now),
+                            "switching": switching["antigravity"],
+                            "paused": settings["refresh_paused"] or switching["antigravity"]},
         },
         "accounts": accounts,
         "now_band": {"next_reset": rules.next_reset(accounts, strip, now), "best": best, "attention": rules.attention(accounts, now, tz)},
@@ -663,8 +691,8 @@ def _signature(pairs):
 
 
 def example_plan(name, now=BASE_NOW):
-    """The SwitchPlan fixture ``plan-<name>`` (one of ``PLANS``) at ``now``: what switch_codex.build_plan and
-    switch_muse's planner make."""
+    """The SwitchPlan fixture ``plan-<name>`` (one of ``PLANS``) at ``now``: what switch_codex,
+    switch_muse, and switch_antigravity planners make."""
     if name not in PLANS:
         raise KeyError(f"Unknown plan {name!r}; choose one of {', '.join(PLANS)}")
     state = example_state("typical", now)
@@ -703,6 +731,15 @@ def example_plan(name, now=BASE_NOW):
             will=["Wait for Muse sessions to close.", "Save the outgoing sign-in.",
                   "Replace only Muse's auth.json and check the selected account."],
             preserved=["Muse settings, trusted folders and session history"])
+    elif name == "antigravity-sessions":
+        target, main = accounts["acc_a2"], accounts["acc_a1"]
+        plan.update(
+            provider="antigravity", target=rules.plan_target(target), current=rules.plan_current(main),
+            running={"codex_consumers": [{"pid": 9401, "kind": "tui", "started": now - 1200, "parent": "Terminal"}]},
+            process_set=[[9401, 133812320000000000]],
+            will=["Wait for Antigravity sessions to close.", "Save the outgoing sign-in.",
+                  "Replace only Antigravity's OAuth token and check the selected account."],
+            preserved=["Antigravity settings, extensions, MCP servers and conversation history"])
     plan["signature"] = _signature(plan["process_set"])
     return plan
 

@@ -16,6 +16,7 @@ from . import diagnostics, intel, readings
 from .contract import ERROR_CODES, PROVIDER_FAILURES, UNSAVED_IDS
 from .core import DeckError, FrozenAccountError, is_frozen
 from .providers import Reading
+from .providers import antigravity as agy_auth
 from .providers import muse as muse_auth
 from .providers.codex import freshness, identity_key, refresh_due, token_state
 from .usage import fill_unreported
@@ -23,16 +24,20 @@ from .usage import fill_unreported
 READ_FAILED = "Could not refresh this account. Your last reading is kept."
 BUSY_ACCOUNT = "This account is being refreshed. Try again in a moment."
 FRESH_MARGIN = 180
-SPENT_KEPT = 20            # replaced Muse refresh tokens remembered per account (_put_muse)
+SPENT_KEPT = 20            # replaced rotating refresh tokens remembered per account (_put_rotating)
 ACTIVE_TOUCH = 3600.0       # how often an active account's `last_active_at` is renewed
 # The flags a usage read owns. It merges only these into the stored flags, so a save or a rename
 # made while the read ran is never overwritten by the read's older copy.
 READ_FLAGS = ("checked", "error_since", "refresh_attempt", "refresh_failures")
 
 
-PROVIDER_NOUNS = {"codex": "Codex account", "muse": "Muse account"}
-# The identity and freshness of a rotating credential (Vault.put_guarded), per file-swapped provider.
-GUARDS = {"codex": (identity_key, freshness), "muse": (muse_auth.identity_key, muse_auth.unordered)}
+PROVIDER_NOUNS = {"codex": "Codex account", "muse": "Muse account", "antigravity": "Antigravity account"}
+PROVIDER_TITLES = {"codex": "Codex", "muse": "Muse", "antigravity": "Antigravity"}
+# The identity and freshness of a rotating credential (Vault.put_guarded), per file/keychain-swapped provider.
+GUARDS = {"codex": (identity_key, freshness), "muse": (muse_auth.identity_key, muse_auth.unordered),
+          "antigravity": (agy_auth.identity_key, agy_auth.freshness)}
+ROTATING = {"muse": (muse_auth, "muse_spent", muse_auth.is_file_login),
+            "antigravity": (agy_auth, "antigravity_spent", agy_auth.is_complete_login)}
 
 
 def default_label(email, provider):
@@ -41,8 +46,10 @@ def default_label(email, provider):
 
 
 def restorable(provider, profile) -> bool:
-    """Whether a saved profile can be switched to: a Muse login has to be a file login."""
-    return muse_auth.is_file_login(profile) if provider == "muse" else provider == "codex"
+    """Whether a saved profile can be switched to."""
+    if provider in ROTATING:
+        return ROTATING[provider][2](profile)
+    return provider == "codex"
 
 
 def error_code(exc) -> str:
@@ -67,7 +74,7 @@ class AccountService:
         self.store, self.vault, self.providers = store, vault, providers
         self.clock, self.observed = clock, observed
         self.lock_for, self.lock_wait, self.on_change = lock_for, lock_wait, on_change
-        self.unsaved = {"codex": None, "muse": None}
+        self.unsaved = {"codex": None, "muse": None, "antigravity": None}
         self._series = {}
         self._series_lock = threading.Lock()
 
@@ -85,7 +92,7 @@ class AccountService:
     def capture(self, provider, *, label=None, owner="v2") -> str:
         """Saves the account signed in right now; returns its id."""
         if provider not in GUARDS:
-            raise DeckError("Choose Codex or Muse.", "invalid")
+            raise DeckError("Choose Codex, Muse or Antigravity.", "invalid")
         adapter = self.providers[provider]
         profile = adapter.current()
         return self.save(provider, profile, adapter.identity(profile), label=label, source="capture", owner=owner)
@@ -94,8 +101,8 @@ class AccountService:
         """Stores a captured profile under its identity (a new account or the saved one). An account whose
         sign-in belongs to another computer is never saved over (FrozenAccountError, kept as an event)."""
         existing = self.store.find(provider, info["identity"])
-        if provider == "muse" and existing is not None and not info.get("plan"):
-            info = {**info, "plan": existing["plan"]}     # Muse names the plan only in its usage answer
+        if provider in ROTATING and existing is not None and not info.get("plan"):
+            info = {**info, "plan": existing["plan"]}     # plan may appear only in a usage answer
         if is_frozen(existing):
             diagnostics.log("capture.refused", lvl="warning", provider=provider, reason=existing["owner"],
                             acct=diagnostics.account_ref(existing["id"]))
@@ -139,10 +146,10 @@ class AccountService:
             raise FrozenAccountError(existing)
         self.store.save_account(provider, info["identity"], existing["label"], info.get("email", ""),
                                 info.get("plan", ""), info.get("org", "") or existing["org"] or "")
-        stored = self._put_muse(key, profile, "live") if provider == "muse" else \
+        stored = self._put_rotating(provider, key, profile, "live") if provider in ROTATING else \
             self.vault.put_guarded(key, profile, "live", *GUARDS[provider])
         if stored == "conflict":
-            name = "Muse" if provider == "muse" else "Codex"
+            name = PROVIDER_TITLES.get(provider, "Codex")
             raise DeckError(f"The saved {name} sign-in belongs to another account. Nothing was changed.",
                             "identity")
         flags = dict((self.store.account(key) or existing)["flags"])
@@ -193,9 +200,9 @@ class AccountService:
         active = active_identity.get(account["provider"]) == account["identity"]
         try:
             profile = self.vault.get(account_id)
-            if account["provider"] == "muse":
-                reading, credential = self._read_muse(account, profile, flags, active=active, now=now,
-                                                      read_only=read_only)
+            if account["provider"] in ROTATING:
+                reading, credential = self._read_rotating(account, profile, flags, active=active, now=now,
+                                                          read_only=read_only)
             else:
                 reading, credential = self._read_codex(account, profile, flags, active=active, now=now,
                                                        read_only=read_only)
@@ -205,7 +212,7 @@ class AccountService:
         expires_in = flags.pop("expires_in", None)
         fields = {"credential_state": credential, "expires_at": None if expires_in is None else now + expires_in}
         plan = reading.meta.get("plan")
-        if plan and account["provider"] == "muse" and plan != account["plan"]:
+        if plan and account["provider"] in ROTATING and plan != account["plan"]:
             fields["plan"] = plan
         if reading.usage is not None:
             readings.record(self.store, account_id, reading.usage)
@@ -292,81 +299,81 @@ class AccountService:
             flags["expires_in"] = None if remaining is None else round(remaining)
         return reading, credential
 
-    def _read_muse(self, account, profile, flags, *, active, now, read_only=False):
-        """The active account is read in place (Muse renews its own file, and that newer copy goes back to the
-        vault); a saved one in a private folder, where a renewed sign-in goes back to the vault through
-        put_guarded. `read_only` (another AccountDeck 2 owns the sign-ins): saved copies go to Muse without their
-        refresh token and nothing is stored; the signed-in login is still read in place, like any `muse usage`
-        run, and Muse may renew it there."""
-        muse = self.providers["muse"]
+    def _read_rotating(self, account, profile, flags, *, active, now, read_only=False):
+        """Active account: read in place and sync the renewed live copy back to the vault. Saved account:
+        read in a private folder and persist rotations through put_guarded (`read_only` omits refresh_token)."""
+        provider = account["provider"]
+        mod = ROTATING[provider][0]
+        adapter = self.providers[provider]
         key = account["id"]
-        live = muse.active_identity()
+        live = adapter.active_identity()
         signed_in = live.status == "ok" and live.identity == account["identity"]
         if active and not signed_in:
-            # Muse's file cannot be read right now. The saved copy may hold the refresh token Muse itself
-            # uses, so it is not renewed here; the next read tries again.
             return Reading(usage=None, checked=now), "live"
         active = signed_in
-        remaining = muse_auth.expires_in(profile, now)
+        remaining = mod.expires_in(profile, now)
         if active:
-            reading = muse.usage(live=True, account=key)
+            reading = adapter.usage(live=True, account=key)
             if not read_only:
-                self.keep_live_muse(key, account["identity"])
+                self._keep_live(provider, key, account["identity"])
         elif read_only and remaining is not None and remaining < FRESH_MARGIN:
-            return Reading(usage=None, checked=now), "expired"     # only a renewal could read it
+            return Reading(usage=None, checked=now), "expired"
         elif read_only:
-            reading = muse.usage(profile, read_only=True, account=key)
+            reading = adapter.usage(profile, read_only=True, account=key)
             if reading.credential == "reauth_required":
-                # Muse wanted to renew, and this copy carries no refresh token: the sign-in itself may be fine
                 return Reading(usage=None, checked=now), "expired"
         else:
-            reading = muse.usage(profile, persist=lambda auth: self._put_muse(key, auth, "probe", expected=profile),
-                                 quarantine=lambda raw: self.vault.quarantine(key, raw), account=key)
+            reading = adapter.usage(profile, persist=lambda auth: self._put_rotating(provider, key, auth, "probe",
+                                                                                     expected=profile),
+                                    quarantine=lambda raw: self.vault.quarantine(key, raw), account=key)
             if reading.meta.get("rotated"):
                 try:
                     profile = self.vault.get(key)
                 except DeckError:
                     pass
-        self._record("muse", key, reading.outcomes, now)
-        remaining = muse_auth.expires_in(profile, now)
+        self._record(provider, key, reading.outcomes, now)
+        remaining = mod.expires_in(profile, now)
         flags["expires_in"] = None if remaining is None or active else round(remaining)
         if active:
             return reading, "live"
         if reading.credential:
             return reading, reading.credential
-        # Muse renews an expired access token with the refresh token during the read, so only a refused
-        # sign-in (reauth_required, above) needs the user. A login with no expiry (1.4.13) never runs out.
         fresh = reading.usage is not None or remaining is None or remaining > FRESH_MARGIN
         return reading, "fresh" if fresh else "expired"
 
-    def keep_live_muse(self, key, identity):
-        """Stores the signed-in Muse login over saved account `key` when it is a complete file login of the same
-        account: Muse renews it in place, and the saved copy must not fall behind. Returns put_guarded's answer,
-        or None when there was nothing to store."""
-        muse = self.providers["muse"]
+    def _keep_live(self, provider, key, identity):
+        """Stores the signed-in rotating login over saved account `key` when it is complete and matches."""
+        mod, _spent_key, complete = ROTATING[provider]
+        adapter = self.providers[provider]
         try:
-            doc = muse.live_document()
+            doc = adapter.live_document()
         except DeckError:
             return None
-        if not muse_auth.is_file_login(doc) or muse_auth.identity_key(doc) != identity:
+        if not complete(doc) or mod.identity_key(doc) != identity:
             return None
-        return self._put_muse(key, doc, "live")
+        return self._put_rotating(provider, key, doc, "live")
 
-    def _put_muse(self, key, doc, source, expected=None):
-        """Vault.put_guarded for a Muse copy, plus the order expiry cannot give: a refresh token the vault has
-        replaced is never stored again (an older auth.json can reappear in Muse's folder: a restored backup,
-        synced dotfiles). Every caller holds account `key`'s lock."""
-        spent = (self.store.account(key) or {"flags": {}})["flags"].get("muse_spent", [])
-        if muse_auth.spent_mark(doc) in spent:
+    def keep_live_muse(self, key, identity):
+        return self._keep_live("muse", key, identity)
+
+    def keep_live_antigravity(self, key, identity):
+        return self._keep_live("antigravity", key, identity)
+
+    def _put_rotating(self, provider, key, doc, source, expected=None):
+        """Vault.put_guarded for a rotating login, plus the spent-token guard so a replaced refresh token is
+        never stored again. Every caller holds account `key`'s lock."""
+        mod, spent_key, _complete = ROTATING[provider]
+        spent = (self.store.account(key) or {"flags": {}})["flags"].get(spent_key, [])
+        if mod.spent_mark(doc) in spent:
             return "kept"
         try:
-            held = muse_auth.spent_mark(self.vault.get(key))
+            held = mod.spent_mark(self.vault.get(key))
         except DeckError:
             held = None
-        stored = self.vault.put_guarded(key, doc, source, *GUARDS["muse"], expected=expected)
-        if stored == "accepted" and held and held != muse_auth.spent_mark(doc):
+        stored = self.vault.put_guarded(key, doc, source, *GUARDS[provider], expected=expected)
+        if stored == "accepted" and held and held != mod.spent_mark(doc):
             flags = dict(self.store.account(key)["flags"])
-            flags["muse_spent"] = [held] + spent[:SPENT_KEPT - 1]
+            flags[spent_key] = [held] + spent[:SPENT_KEPT - 1]
             self.store.update(key, flags=flags)
         return stored
 
@@ -435,19 +442,20 @@ class AccountService:
         now = self.clock()
         row["checked"] = now
         try:
-            if provider == "muse":
-                muse = self.providers["muse"]
-                live = muse.active_identity()
+            if provider in ROTATING:
+                adapter = self.providers[provider]
+                live = adapter.active_identity()
                 if live.status != "ok" or live.identity != row["identity"]:
                     return "identity"
                 if row["label"] is None:
-                    doc = muse.live_document() or {}
+                    doc = adapter.live_document() or {}
                     try:
-                        info = muse.identity(doc)
-                        row.update(label=default_label(info["email"], "muse"), email=info["email"] or None)
+                        info = adapter.identity(doc)
+                        row.update(label=default_label(info["email"], provider), email=info["email"] or None,
+                                   plan=info.get("plan") or row["plan"])
                     except DeckError:
                         pass
-                reading = muse.usage(live=True, account=UNSAVED_IDS["muse"])
+                reading = adapter.usage(live=True, account=UNSAVED_IDS[provider])
                 if reading.meta.get("plan"):
                     row["plan"] = reading.meta["plan"]
                 row["expires_in"] = None

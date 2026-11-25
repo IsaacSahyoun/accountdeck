@@ -95,6 +95,8 @@ class Paths:
     codex_families: tuple[str, ...]    # Codex app bundle ids the process table attributes (none live yet)
     muse_config: Path                  # ~/.config/muse: Muse Code's auth.json, settings and trust list
     muse_exe: Path | None              # None live: found at run time (~/.local/bin/muse-bin-<version>)
+    antigravity_config: Path           # ~/.gemini/antigravity-cli: Antigravity CLI's fallback token and settings
+    antigravity_exe: Path | None       # None live: found at run time (PATH, ~/.local/bin/agy)
 
     @property
     def codex_managed_configs(self) -> tuple[Path, Path]:
@@ -148,22 +150,25 @@ class Paths:
         return _mac_paths(_mac_home(), data_dir)
 
     @staticmethod
-    def synthetic(root: Path, *, codex_stub: bool = True, muse_stub: bool = True) -> "Paths":
+    def synthetic(root: Path, *, codex_stub: bool = True, muse_stub: bool = True,
+                  antigravity_stub: bool = True) -> "Paths":
         """This Mac's layout under `root`: creates `root` (never its parents) and the skeleton inside it,
         and registers `root` with procs as test-owned. `codex_stub` names
-        `root/bin/codex` as the Codex CLI (providers.fake writes a synthetic app-server there) and
-        `muse_stub` names `root/bin/muse` as Muse Code (providers.fake writes a synthetic one)."""
+        `root/bin/codex` as the Codex CLI (providers.fake writes a synthetic app-server there),
+        `muse_stub` names `root/bin/muse` as Muse Code, and `antigravity_stub` names `root/bin/agy`
+        as Antigravity CLI (providers.fake writes synthetic stubs for each)."""
         root = Path(root).resolve()
         home = root / "home"
         paths = replace(_mac_paths(home, root / "data"), mode="synthetic",
                         codex_exe=root / "bin" / "codex" if codex_stub else None,
-                        muse_exe=root / "bin" / "muse" if muse_stub else None, temp_root=root,
+                        muse_exe=root / "bin" / "muse" if muse_stub else None,
+                        antigravity_exe=root / "bin" / "agy" if antigravity_stub else None, temp_root=root,
                         codex_families=SYNTHETIC_CODEX_FAMILIES)
         # Registered first: procs refuses a root outside the temp folder (or outside safe mode)
         # before anything is created there.
         _register_test_root(root)
         root.mkdir(exist_ok=True)
-        for directory in (paths.data_dir, paths.codex_home, paths.muse_config, root / "bin"):
+        for directory in (paths.data_dir, paths.codex_home, paths.muse_config, paths.antigravity_config, root / "bin"):
             directory.mkdir(parents=True, exist_ok=True)
         return paths
 
@@ -200,7 +205,8 @@ def _mac_paths(home: Path, data_dir: Path | None = None) -> Paths:
         mode="live", home=home, data_dir=Path(data_dir or env_data_dir() or support / "AccountDeck2"),
         claude_user_config=home / ".claude.json", codex_home=home / ".codex", codex_exe=None,
         python_exe=Path(sys.executable), repo_root=REPO_ROOT, temp_root=None,
-        codex_families=(), muse_config=home / ".config" / "muse", muse_exe=None)
+        codex_families=(), muse_config=home / ".config" / "muse", muse_exe=None,
+        antigravity_config=home / ".gemini" / "antigravity-cli", antigravity_exe=None)
 
 
 def mac_applications(home) -> tuple[Path, Path]:
