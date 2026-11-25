@@ -38,7 +38,7 @@ import time
 from . import config, diagnostics
 from .config import SafetyViolation
 from .core import DeckError
-from .platform import libproc
+from .platform import facts_mac, libproc
 
 __all__ = [
     "SafetyViolation", "ProcessInfo", "ProcessSet", "ConsentToken", "KINDS", "classify",
@@ -219,12 +219,26 @@ def classify(rows, paths) -> dict[str, list[ProcessInfo]]:
     return grouped
 
 
+def antigravity_exe_path(paths) -> str | None:
+    """Resolved path to the Antigravity CLI binary when installed, so symlinked or differently named
+    native binaries are still recognised as Antigravity sessions."""
+    try:
+        return os.path.realpath(facts_mac.antigravity_exe(paths))
+    except (DeckError, OSError, AttributeError):
+        return None
+
+
+def is_antigravity_path(path: str | None, agy_bin: str | None) -> bool:
+    return bool(agy_bin and path and (str(path) == agy_bin or os.path.realpath(str(path)) == agy_bin))
+
+
 def with_kinds(rows, paths) -> list[ProcessInfo]:
     """`rows` with their `kind` set."""
-    return [replace(row, kind=_kind(row, paths)) for row in rows]
+    agy_bin = antigravity_exe_path(paths)
+    return [replace(row, kind=_kind(row, paths, agy_bin=agy_bin)) for row in rows]
 
 
-def _kind(row: ProcessInfo, paths) -> str:
+def _kind(row: ProcessInfo, paths, *, agy_bin: str | None = None) -> str:
     name = row.name.lower()
     if name in NOT_A_SESSION_NAMES:
         return "other"
@@ -251,7 +265,7 @@ def _kind(row: ProcessInfo, paths) -> str:
         except ValueError:
             words = []
         return "muse_host" if len(words) > 1 and words[1] == "serve" else "muse_session"
-    if name in AGY_NAMES:
+    if name in AGY_NAMES or is_antigravity_path(row.path, agy_bin):
         try:
             words = shlex.split(row.cmdline or "")
         except ValueError:

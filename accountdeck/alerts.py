@@ -213,6 +213,9 @@ def switch_result(label, provider, verified, now):
     if verified == "unconfirmed" and provider == "muse":
         return _alert("switch_result", None, None, f"Switched {name} to {label}.",
                       "Muse could not report usage to confirm the sign-in. The next usage check tries again.", now, "info")
+    if verified == "unconfirmed" and provider == "antigravity":
+        return _alert("switch_result", None, None, f"Switched {name} to {label}.",
+                      "Antigravity could not report usage to confirm the sign-in. The next usage check tries again.", now, "info")
     if verified == "unconfirmed":
         return _alert("switch_result", None, None, f"Switched {name} to {label}.",
                       f"{name} opened — still confirming the sign-in in the background.", now, "info")

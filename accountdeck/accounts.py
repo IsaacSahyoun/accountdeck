@@ -188,7 +188,7 @@ class AccountService:
         """Reads one account (a saved id or an unsaved row id) and records the outcome; returns
         "ok", "rate_limited", "outage" or another failure kind."""
         if account_id in UNSAVED_IDS.values():
-            return self.read_unsaved(account_id.removeprefix("unsaved-"))
+            return self.read_unsaved(account_id.removeprefix("unsaved-"), read_only=read_only)
         account = self.store.account(account_id)
         if account is None:
             return "not_found"
@@ -312,7 +312,15 @@ class AccountService:
             return Reading(usage=None, checked=now), "live"
         active = signed_in
         remaining = mod.expires_in(profile, now)
-        if active:
+        if active and provider == "antigravity" and read_only:
+            live_doc = adapter.live_document()
+            rem = mod.expires_in(live_doc, now) if mod.is_complete_login(live_doc) else -1
+            if not mod.is_complete_login(live_doc) or (rem is not None and rem < FRESH_MARGIN):
+                return Reading(usage=None, checked=now), "live"
+            reading = adapter.usage(live_doc, read_only=True, account=key)
+            if reading.credential == "reauth_required":
+                return Reading(usage=None, checked=now), "live"
+        elif active:
             reading = adapter.usage(live=True, account=key)
             if not read_only:
                 self._keep_live(provider, key, account["identity"])
@@ -433,7 +441,7 @@ class AccountService:
                                                 "expires_in": None, "last_outcome": None}
         return current
 
-    def read_unsaved(self, provider) -> str:
+    def read_unsaved(self, provider, *, read_only=False) -> str:
         row = self.unsaved.get(provider)
         if row is None:
             return "not_found"
@@ -447,15 +455,24 @@ class AccountService:
                 live = adapter.active_identity()
                 if live.status != "ok" or live.identity != row["identity"]:
                     return "identity"
+                doc = adapter.live_document()
                 if row["label"] is None:
-                    doc = adapter.live_document() or {}
                     try:
-                        info = adapter.identity(doc)
+                        info = adapter.identity(doc or {})
                         row.update(label=default_label(info["email"], provider), email=info["email"] or None,
                                    plan=info.get("plan") or row["plan"])
                     except DeckError:
                         pass
-                reading = adapter.usage(live=True, account=UNSAVED_IDS[provider])
+                if provider == "antigravity" and read_only:
+                    mod = ROTATING[provider][0]
+                    rem = mod.expires_in(doc, now) if mod.is_complete_login(doc) else -1
+                    if not mod.is_complete_login(doc) or (rem is not None and rem < FRESH_MARGIN):
+                        return "skipped"
+                    reading = adapter.usage(doc, read_only=True, account=UNSAVED_IDS[provider])
+                    if reading.credential == "reauth_required":
+                        return "skipped"
+                else:
+                    reading = adapter.usage(live=True, account=UNSAVED_IDS[provider])
                 if reading.meta.get("plan"):
                     row["plan"] = reading.meta["plan"]
                 row["expires_in"] = None

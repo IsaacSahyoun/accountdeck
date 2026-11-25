@@ -343,10 +343,12 @@ def _agy_shape(bid, span_name, group_name, used):
         return _AGY_BUCKETS[bid]
     minutes = (SESSION_MINUTES if span_name == "5h" or bid.endswith("-5h")
                else WEEKLY_MINUTES if span_name == "weekly" or bid.endswith("-weekly") else None)
-    slot = "secondary" if minutes == WEEKLY_MINUTES else "primary"
-    span_lbl, span_short = _span_label(minutes, slot), _span_short(minutes, slot)
     name = group_name or title(bid)
     kind = "model" if used is not None else "other"
+    if minutes is None:
+        return (kind, name, name, name if kind == "model" else None, None)
+    slot = "secondary" if minutes == WEEKLY_MINUTES else "primary"
+    span_lbl, span_short = _span_label(minutes, slot), _span_short(minutes, slot)
     return (kind, f"{name} {span_lbl[0].lower()}{span_lbl[1:]}", f"{name} {span_short}",
             name if kind == "model" else None, minutes)
 
@@ -363,7 +365,10 @@ def antigravity_usage(data, *, now=None):
         if not isinstance(group, dict):
             continue
         group_name = _text(group.get("name")) or ""
-        for bucket in group.get("buckets") or ():
+        buckets = group.get("buckets")
+        if not isinstance(buckets, list):
+            continue
+        for bucket in buckets:
             if not isinstance(bucket, dict):
                 continue
             bid = _text(bucket.get("id"))
@@ -375,16 +380,14 @@ def antigravity_usage(data, *, now=None):
             if reset is not None and reset <= 0:
                 reset = None
             wid = f"antigravity:{bid}"
-            raw.append({"key": wid, "used": used, "reset": reset})
             disabled = bucket.get("disabled") is True
-            if used is None and disabled:
+            raw.append({"key": wid, "used": used, "reset": reset, **({"disabled": True} if disabled else {})})
+            if disabled:
                 continue
             kind, label, short, model, minutes = _agy_shape(bid, _text(bucket.get("window")) or "", group_name, used)
             scope = None if kind in ("session", "weekly") else (model or group_name or bid)
-            win = _window(wid, kind, label, short, model, minutes, used, reset, group=group_name or None, scope=scope)
-            if disabled:
-                win["blocked"] = "disabled"
-            windows.append(win)
+            windows.append(_window(wid, kind, label, short, model, minutes, used, reset,
+                                   group=group_name or None, scope=scope))
     now = time.time() if now is None else now
     return {"checked": now, "windows": _shown(windows), "raw_windows": raw,
             "credits": [], "reset_credits": [], "tokens": None}

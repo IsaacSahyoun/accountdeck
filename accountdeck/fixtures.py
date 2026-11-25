@@ -738,8 +738,8 @@ def example_plan(name, now=BASE_NOW):
             running={"codex_consumers": [{"pid": 9401, "kind": "tui", "started": now - 1200, "parent": "Terminal"}]},
             process_set=[[9401, 133812320000000000]],
             will=["Wait for Antigravity sessions to close.", "Save the outgoing sign-in.",
-                  "Replace only Antigravity's OAuth token and check the selected account."],
-            preserved=["Antigravity settings, extensions, MCP servers and conversation history"])
+                  "Replace only Antigravity's sign-in token and check the selected account."],
+            preserved=["Antigravity settings, MCP servers, skills and conversation history"])
     plan["signature"] = _signature(plan["process_set"])
     return plan
 

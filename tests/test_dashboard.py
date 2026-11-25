@@ -640,6 +640,31 @@ class OtherClientsRowsTest(DashboardTestCase):
         self.assertEqual(self.posted(server), [("switch-plan", {"id": account["id"]})])
         self.assertEqual(self.browser.problems, [])
 
+    def test_antigravity_busy_session_sheet_offers_wait_and_never_end_session(self):
+        state = fixtures.example_state("typical", now=time.time())
+        plan = fixtures.example_plan("antigravity-sessions", now=time.time())
+        server = self.show(state)
+        orig_action = server.engine.action
+
+        def action_with_plan(name, body):
+            orig_action(name, body)
+            return {"plan": plan} if name == "switch-plan" else {}
+
+        server.engine.action = action_with_plan
+        account = self.account(state, "antigravity", active=False)
+        self.browser.click(f"{row(account)}.querySelector('[data-primary]')")
+        self.browser.wait(f"{SHEET}.open && document.getElementById('modal-title').textContent.includes('Switch Antigravity')",
+                          "the Antigravity switch plan sheet")
+        self.assertEqual(self.browser.js(f"{SHEET}.querySelector('[data-choice=\"now\"]').disabled"), True)
+        self.assertEqual(self.browser.js(f"{SHEET}.querySelector('[data-choice=\"idle\"]').disabled"), False)
+        self.assertIsNone(self.browser.js(button("End Session", SHEET)))
+        self.browser.click(f"{SHEET}.querySelector('[data-choice=\"idle\"]')")
+        posted = self.posted(server, 2)
+        self.assertEqual(posted[-1][0], "switch")
+        self.assertEqual(posted[-1][1]["consent"], "idle")
+        self.assertEqual(posted[-1][1]["plan_id"], plan["plan_id"])
+        self.assertEqual(self.browser.problems, [])
+
     def test_the_account_in_use_and_not_saved_offers_save_and_no_menu(self):
         state = fixtures.example_state("first-run", now=time.time())
         server = self.show(state)

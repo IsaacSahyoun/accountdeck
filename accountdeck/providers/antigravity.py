@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
@@ -40,6 +41,8 @@ TOKEN_FILE = "antigravity-oauth-token"
 USAGE_TIMEOUT = 25.0
 KILL_WAIT = 3
 MAX_OUTPUT = 256 * 1024
+# Keep values comfortably inside keychain.MAX_LINE (4032) so credentials always go via `security -i` stdin, never argv.
+MAX_KEYCHAIN_VALUE = 3800
 PRINT_TIMEOUT = "20s"
 AUTO_UPDATE_OFF = {"AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
 ISOLATED_SSH = {"SSH_TTY": "/dev/pts/0"}
@@ -49,6 +52,7 @@ _AUTH_OVERRIDES = (
 )
 _SSH_VARS = ("SSH_TTY", "SSH_CLIENT", "SSH_CONNECTION")
 _API_AUTH_METHODS = frozenset({"api_key", "adc"})
+_KC_BACKOFF = 30.0
 
 KEYCHAIN_UNAVAILABLE = (
     "Antigravity's login in the keychain could not be read. Unlock the keychain, or allow AccountDeck "
@@ -57,20 +61,23 @@ KEYCHAIN_UNAVAILABLE = (
 TOO_LARGE = "Antigravity's login is too large for AccountDeck to write to the keychain. Nothing was changed."
 REJECTED_MESSAGE = "Antigravity's sign-in is no longer accepted. Sign in again with Add Account."
 UNAVAILABLE_MESSAGE = "Antigravity could not report usage right now. Try again shortly."
+TIMEOUT_MESSAGE = "Antigravity took too long to report usage. Try again shortly."
 API_KEY_MESSAGE = "Antigravity is using an API key or ADC credentials, not a Google account sign-in."
 INCOMPLETE_MESSAGE = "The Antigravity sign-in has no usable tokens."
 
 _REAUTH_HINTS = (
     "not signed in", "not logged in", "invalid_grant", "token has been expired or revoked",
-    "token revoked", "re-authenticate", "reauthenticate", "unauthorized", "401",
+    "token revoked", "re-authenticate", "reauthenticate", "unauthorized",
     "sign in again", "login required",
 )
-_RATE_HINTS = ("rate limit", "rate_limit", "429", "too many requests", "resource_exhausted")
+_RATE_HINTS = ("rate limit", "rate_limit", "too many requests", "resource_exhausted")
 _NETWORK_HINTS = (
     "connection refused", "connection reset", "no such host", "network is unreachable",
     "dns", "timed out", "timeout", "deadline exceeded", "eof", "offline", "dial tcp",
     "could not resolve", "temporary failure",
 )
+_HTTP_401 = re.compile(r"(?<![:.0-9])401(?![0-9])")
+_HTTP_429 = re.compile(r"(?<![:.0-9])429(?![0-9])")
 
 
 def cleared_env(*, isolated=False) -> tuple[str, ...]:
@@ -217,17 +224,32 @@ class AntigravityCredStore:
         except keychain.KeychainError as exc:
             raise _keychain_error(exc) from None
 
+    def read_keychain_raw(self) -> str | None:
+        return self._get_keychain()
+
+    def read_file_raw(self) -> bytes | None:
+        if not self.token_path.exists():
+            return None
+        try:
+            return self.token_path.read_bytes()
+        except OSError:
+            raise DeckError("Antigravity's token file could not be read.", "identity") from None
+
+    def uses_keychain_for_write(self) -> bool:
+        if not self.use_keychain:
+            return False
+        before = self._get_keychain()
+        return not (before is None and self.token_path.exists())
+
     def read_raw(self) -> tuple[str, str | bytes] | None:
         """Returns ('keychain', text) or ('file', bytes), or None when signed out. Fails closed when
         Keychain is locked or unreadable (never falls back to a potentially stale file)."""
         text = self._get_keychain()
         if text is not None:
             return ("keychain", text)
-        if self.token_path.exists():
-            try:
-                return ("file", self.token_path.read_bytes())
-            except OSError:
-                raise DeckError("Antigravity's token file could not be read.", "identity") from None
+        raw = self.read_file_raw()
+        if raw is not None:
+            return ("file", raw)
         return None
 
     def read(self) -> dict | None:
@@ -246,34 +268,42 @@ class AntigravityCredStore:
         return doc
 
     def write(self, tx, doc: dict) -> None:
-        """Writes `doc` as the live sign-in through `tx` (supports DryRun). In Keychain mode, updates
-        Keychain and removes any stale fallback token file so `agy` never sees split-brain state."""
+        """Writes `doc` as the live sign-in through `tx` (supports DryRun). In Keychain mode, records any
+        fallback file's before-bytes in the same transaction before writing Keychain, then removes the stale file."""
         data = json_bytes(doc)
         if not hasattr(tx, "doc"):
             tx.write(self.token_path, data)
-            if self.use_keychain and len(encode_keyring(doc)) > keychain.MAX_VALUE:
+            if self.uses_keychain_for_write() and len(encode_keyring(doc)) > MAX_KEYCHAIN_VALUE:
                 raise DeckError(TOO_LARGE, "unsupported")
             return
         if self.use_keychain:
             before = self._get_keychain()
-            # If Keychain has no item and the file exists, the user is in file-fallback mode: update the file.
             if before is None and self.token_path.exists():
                 tx.write(self.token_path, data)
                 return
             text = encode_keyring(doc)
-            if len(text) > keychain.MAX_VALUE:
+            if len(text) > MAX_KEYCHAIN_VALUE:
                 raise DeckError(TOO_LARGE, "unsupported")
+            file_before = self.read_file_raw()
             tx.doc.setdefault("keychain_changes", []).append({
                 "service": KEYCHAIN_SERVICE, "account": KEYCHAIN_ACCOUNT,
                 "before": before, "after": digest(text.encode("ascii")),
             })
+            if file_before is not None:
+                path = tx.check(self.token_path)
+                tx.doc.setdefault("changes", []).append({
+                    "path": str(path), "before": base64.b64encode(file_before).decode("ascii"), "after": None,
+                })
             tx.save()
             try:
                 keychain.set(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, text, keychain=self.keychain, replace=True)
             except keychain.KeychainError as exc:
                 raise _keychain_error(exc) from None
-            if self.token_path.exists():
-                tx.write(self.token_path, None)
+            if file_before is not None:
+                try:
+                    self.token_path.unlink(missing_ok=True)
+                except OSError as exc:
+                    diagnostics.log("antigravity.stale_file_unlink_failed", "warning", detail=str(exc))
             return
         tx.write(self.token_path, data)
 
@@ -288,6 +318,8 @@ class AntigravityCredStore:
     def write_keychain_raw(self, text: str) -> None:
         if not self.use_keychain:
             return
+        if len(text) > MAX_KEYCHAIN_VALUE:
+            raise DeckError(TOO_LARGE, "unsupported")
         try:
             keychain.set(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, text, keychain=self.keychain, replace=True)
         except keychain.KeychainError as exc:
@@ -297,13 +329,13 @@ class AntigravityCredStore:
 def classify_failure(rc: int | None, text: str) -> ProviderError:
     """Classifies a non-zero or failed `agy --print /usage` run into a ProviderError."""
     low = (text or "").lower()
-    if any(hint in low for hint in _REAUTH_HINTS):
-        return ProviderError("refresh_rejected", message=REJECTED_MESSAGE, detail="auth")
-    if any(hint in low for hint in _RATE_HINTS):
-        return ProviderError("rate_limited", retry_after=900, detail="rate_limited")
     if any(hint in low for hint in _NETWORK_HINTS):
-        return ProviderError("network", detail="network")
-    return ProviderError("codex", message=UNAVAILABLE_MESSAGE, detail=f"exit_{rc}")
+        return ProviderError("network", detail="network", meta={"class": "network"})
+    if any(hint in low for hint in _REAUTH_HINTS) or _HTTP_401.search(low):
+        return ProviderError("refresh_rejected", message=REJECTED_MESSAGE, detail="auth", meta={"class": "4xx"})
+    if any(hint in low for hint in _RATE_HINTS) or _HTTP_429.search(low):
+        return ProviderError("rate_limited", retry_after=900, detail="rate_limited", meta={"class": "429"})
+    return ProviderError("codex", message=UNAVAILABLE_MESSAGE, detail=f"exit_{rc}", meta={"class": "other"})
 
 
 def _extract_json(raw: str) -> dict | None:
@@ -339,6 +371,7 @@ class Antigravity:
         self.timings = timings or Timings()
         self.clock, self.sleep = clock, sleep
         self.store = AntigravityCredStore(paths, keychain_path=keychain_path)
+        self._kc_backoff = (0.0, "")
 
     @property
     def token_path(self) -> Path:
@@ -358,7 +391,9 @@ class Antigravity:
         return [str(facts_mac.antigravity_exe(self.paths))]
 
     def live_document(self) -> dict | None:
-        return self.store.read()
+        doc = self.store.read()
+        self._kc_backoff = (0.0, "")
+        return doc
 
     @staticmethod
     def identity(doc) -> dict:
@@ -367,11 +402,21 @@ class Antigravity:
             raise DeckError("This Antigravity sign-in has no account email.", "identity")
         return {"identity": ident, "email": email_of(doc) or "", "plan": usage.antigravity_plan(doc), "org": ""}
 
-    def active_identity(self) -> ActiveIdentity:
+    def active_identity(self, *, fresh: bool = False) -> ActiveIdentity:
+        if (self.store.use_keychain and self.store.keychain is None
+                and not self.token_path.exists() and self.executable() is None):
+            return ActiveIdentity("absent")
+        until, reason = self._kc_backoff
+        if not fresh and until and self.clock() < until:
+            return ActiveIdentity("unknown", reason=reason)
         try:
             doc = self.store.read()
         except DeckError as exc:
-            return ActiveIdentity("unknown", reason=exc.code or "unreadable")
+            code = exc.code or "unreadable"
+            if code in ("busy", "vault"):
+                self._kc_backoff = (self.clock() + _KC_BACKOFF, code)
+            return ActiveIdentity("unknown", reason=code)
+        self._kc_backoff = (0.0, "")
         if doc is None:
             return ActiveIdentity("absent")
         if auth_method(doc) in _API_AUTH_METHODS:
@@ -382,12 +427,12 @@ class Antigravity:
         return ActiveIdentity("ok", ident)
 
     def validate_switchable(self) -> None:
-        doc = self.store.read()
+        doc = self.live_document()
         if doc is not None and auth_method(doc) in _API_AUTH_METHODS:
             raise DeckError(API_KEY_MESSAGE, "unsupported")
 
     def current(self) -> dict:
-        doc = self.store.read()
+        doc = self.live_document()
         if doc is None:
             raise DeckError("Sign in to Antigravity first.", "login_needed")
         if auth_method(doc) in _API_AUTH_METHODS:
@@ -419,7 +464,8 @@ class Antigravity:
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=KILL_WAIT)
-                raise ProviderError("timeout", detail="timeout") from None
+                raise ProviderError("network", detail="timeout", meta={"class": "timeout"},
+                                    message=TIMEOUT_MESSAGE) from None
             stdout.seek(0)
             out = stdout.read(MAX_OUTPUT).decode("utf-8", "replace")
             stderr.seek(0)
@@ -429,7 +475,7 @@ class Antigravity:
             detail = (err or out or "").strip()
             raise classify_failure(process.returncode, detail)
         if payload is None:
-            raise ProviderError("codex", message=UNAVAILABLE_MESSAGE, detail="invalid_json")
+            raise ProviderError("codex", message=UNAVAILABLE_MESSAGE, detail="invalid_json", meta={"class": "other"})
         if payload.get("status") not in (None, "SUCCESS"):
             msg = str(payload.get("error") or payload.get("message") or payload.get("status"))
             raise classify_failure(1, msg)
@@ -441,22 +487,33 @@ class Antigravity:
             return meta
         try:
             raw = path.read_bytes()
+        except OSError as exc:
+            raise DeckError("Antigravity's renewed sign-in could not be read.", "vault") from exc
+        try:
             after = json.loads(raw.decode("utf-8-sig"))
-        except (OSError, ValueError, UnicodeDecodeError):
-            if quarantine is not None:
-                try:
-                    quarantine(path.read_bytes())
-                except OSError:
-                    pass
-                meta["needs_review"] = True
+        except (ValueError, UnicodeDecodeError):
+            if quarantine is None:
+                raise DeckError("Antigravity's renewed sign-in could not be saved.", "vault") from None
+            quarantine(raw)
+            meta["needs_review"] = True
             return meta
-        if not isinstance(after, dict) or after == before:
+        if not isinstance(after, dict):
+            if quarantine is None:
+                raise DeckError("Antigravity's renewed sign-in could not be saved.", "vault") from None
+            quarantine(raw)
+            meta["needs_review"] = True
+            return meta
+        if after == before:
             return meta
         if not is_complete_login(after) or identity_key(after) != identity_key(before):
-            if quarantine is not None:
-                quarantine(raw)
-                meta["needs_review"] = True
+            if quarantine is None:
+                raise DeckError("Antigravity changed account while checking usage.", "identity")
+            quarantine(raw)
+            meta["needs_review"] = True
             return meta
+        plan = usage.antigravity_plan(after)
+        if plan:
+            meta["plan"] = plan
         if persist is not None:
             result = persist(after)
             if result == "accepted":
@@ -474,7 +531,7 @@ class Antigravity:
             return self._usage_live(now, started, account)
         if not is_complete_login(profile):
             return Reading(usage=None, source="helper",
-                           error=ProviderError("refresh_rejected", message=REJECTED_MESSAGE),
+                           error=ProviderError("refresh_rejected", message=REJECTED_MESSAGE, meta={"class": "4xx"}),
                            credential="reauth_required", checked=now)
         ref = diagnostics.account_ref(account or identity_key(profile))
         self.workspace.mkdir(parents=True, exist_ok=True)
@@ -487,7 +544,8 @@ class Antigravity:
         try:
             try:
                 payload = self._run_usage(home, isolated=True)
-                reading = self._parsed(payload, now, started, account, isolated=True)
+                reading = self._parsed(payload, now, started, account, isolated=True,
+                                       plan=usage.antigravity_plan(profile))
             except ProviderError as exc:
                 reading = self._failed(exc, now, started, account, isolated=True)
             finally:
@@ -513,22 +571,28 @@ class Antigravity:
             payload = self._run_usage(Path(self.paths.home), isolated=False)
         except ProviderError as exc:
             return self._failed(exc, now, started, account, isolated=False)
-        return self._parsed(payload, now, started, account, isolated=False)
+        plan = ""
+        try:
+            doc = self.live_document()
+            plan = usage.antigravity_plan(doc) if doc else ""
+        except DeckError:
+            pass
+        return self._parsed(payload, now, started, account, isolated=False, plan=plan)
 
-    def _parsed(self, payload, now, started, account, *, isolated) -> Reading:
+    def _parsed(self, payload, now, started, account, *, isolated, plan="") -> Reading:
         parsed = usage.antigravity_usage(payload, now=now)
         if not parsed["windows"] and not parsed["raw_windows"]:
-            err = ProviderError("codex", message=UNAVAILABLE_MESSAGE, detail="empty_usage")
+            err = ProviderError("codex", message=UNAVAILABLE_MESSAGE, detail="empty_usage", meta={"class": "other"})
             return self._failed(err, now, started, account, isolated=isolated)
         diagnostics.log("antigravity.usage", acct=diagnostics.account_ref(account), isolated=isolated,
                         outcome="ok", windows=len(parsed["windows"]), ms=round((time.perf_counter() - started) * 1000))
-        return Reading(usage=parsed, source="helper", checked=now, outcomes=(("helper", "usage", "2xx"),))
+        meta = {"plan": plan} if plan else {}
+        return Reading(usage=parsed, source="helper", checked=now, outcomes=(("helper", "usage", "2xx"),), meta=meta)
 
     def _failed(self, exc: ProviderError, now, started, account, *, isolated) -> Reading:
         credential = "reauth_required" if exc.kind == "refresh_rejected" else None
-        cls = "429" if exc.kind == "rate_limited" else "4xx" if credential else "error"
         diagnostics.log("antigravity.usage", lvl="warning", acct=diagnostics.account_ref(account),
                         isolated=isolated, outcome=exc.kind, detail=exc.detail,
                         ms=round((time.perf_counter() - started) * 1000))
         return Reading(usage=None, source="helper", error=exc, credential=credential, checked=now,
-                       outcomes=(("helper", "usage", cls),))
+                       outcomes=(("helper", "usage", exc.http_class),))

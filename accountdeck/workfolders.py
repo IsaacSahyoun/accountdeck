@@ -29,12 +29,28 @@ WHOLE = {"codex": lambda doc: codex.fingerprint(doc) is not None,
          "antigravity": lambda doc: antigravity.is_complete_login(doc)}
 
 
+TERMINAL_MARKER = ".terminal-login.json"
+
+
+def _terminal_running(engine, folder: Path) -> bool:
+    marker = folder / TERMINAL_MARKER
+    if not marker.exists():
+        return False
+    try:
+        record = json.loads(marker.read_bytes().decode("utf-8"))
+        if not isinstance(record, dict):
+            return True
+        return not engine.procs.cli_enrollment_exited(record)
+    except Exception:
+        return True
+
+
 def sweep(engine) -> int:
     """Once at start, before any read: deletes the helper folders an earlier run left behind and returns how
     many. A login found in one is offered to the vault under the account it belongs to, and the vault's own
     rule decides whether it is the newer copy. One the vault does not take, or that belongs to no saved
-    account, is kept encrypted for review (Vault.quarantine). A folder whose helper still runs is left for
-    the next start, and so is one whose login could not be stored."""
+    account, is kept encrypted for review (Vault.quarantine). A folder whose helper or enrollment terminal still
+    runs is left for the next start, and so is one whose login could not be stored."""
     work = Path(engine.paths.data_dir) / "work"
     try:
         folders = sorted(entry for entry in work.iterdir() if entry.name.startswith(tuple(KINDS)))
@@ -43,12 +59,12 @@ def sweep(engine) -> int:
     removed = 0
     for folder in folders:
         kind = next(kind for prefix, kind in KINDS.items() if folder.name.startswith(prefix))
-        if folder.is_symlink() or not folder.is_dir() or helper_running(folder):
+        if folder.is_symlink() or not folder.is_dir() or helper_running(folder) or _terminal_running(engine, folder):
             diagnostics.log("work.left", "warning")
             continue
         try:
             if kind is not None:
-                _keep(engine, kind[0], folder / kind[1])
+                _keep(engine, kind[0], folder / kind[1], is_login=folder.name.startswith("agy-login-"))
             facts_mac.remove_work_directory(folder, work)
             removed += 1
         except Exception as exc:
@@ -58,7 +74,7 @@ def sweep(engine) -> int:
     return removed
 
 
-def _keep(engine, client, path):
+def _keep(engine, client, path, *, is_login=False):
     """Stores the login at `path` when it is worth keeping. Raises when it could not be stored."""
     try:
         raw = path.read_bytes()
@@ -79,6 +95,11 @@ def _keep(engine, client, path):
             if _offer(engine, client, key, doc) == "accepted":
                 diagnostics.log("work.login_saved", "warning", provider=client, account=diagnostics.account_ref(key))
                 return
+    elif is_login and client == "antigravity" and isinstance(doc, dict) and WHOLE[client](doc):
+        saved = engine.accounts.save("antigravity", doc, antigravity.Antigravity.identity(doc),
+                                     source="login", owner="v2")
+        diagnostics.log("work.login_saved", "warning", provider=client, account=diagnostics.account_ref(saved))
+        return
     engine.vault.quarantine(key, raw)
     diagnostics.log("work.kept_for_review", "warning", provider=client)
 
