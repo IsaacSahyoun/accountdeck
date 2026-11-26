@@ -214,6 +214,8 @@ def without_refresh(doc) -> dict:
 
 def _keychain_error(exc) -> DeckError:
     reason = getattr(exc, "reason", "failed")
+    if reason == "duplicate":
+        return DeckError("The outgoing sign-in changed.", "identity")
     if reason == "too_large":
         return DeckError(TOO_LARGE, "unsupported")
     if reason == "unsupported":
@@ -400,7 +402,8 @@ class AntigravityCredStore:
                 raise DeckError(TOO_LARGE, "unsupported")
 
     def _write_keychain(self, tx, text: str, before: str | None, file_before: bytes | None,
-                        before_mutate, check_consent, mark_write, preserve_primary, preserve_fallback) -> None:
+                        before_mutate, check_consent, mark_write, unmark_write,
+                        preserve_primary, preserve_fallback) -> None:
         if before_mutate is not None:
             before_mutate()
         if before is not None and preserve_primary is not None:
@@ -419,20 +422,22 @@ class AntigravityCredStore:
         tx.save()
         if before_mutate is not None:
             before_mutate()
-        if self._get_keychain() != before:
+        if self._get_keychain() != before or (before is None and self.read_file_raw() is not None):
             raise DeckError("The outgoing sign-in changed.", "identity")
         if before_mutate is not None:
             before_mutate()
-        if self._get_keychain() != before:
+        if self._get_keychain() != before or (before is None and self.read_file_raw() is not None):
             raise DeckError("The outgoing sign-in changed.", "identity")
         if check_consent is not None:
             check_consent()
         if mark_write is not None:
             mark_write()
         try:
-            keychain.set(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, text, keychain=self.keychain, replace=True,
-                         stdin_only=True)
+            keychain.set(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, text, keychain=self.keychain,
+                         replace=(before is not None), stdin_only=True)
         except keychain.KeychainError as exc:
+            if before is None and getattr(exc, "reason", None) == "duplicate" and unmark_write is not None:
+                unmark_write()
             raise _keychain_error(exc) from None
         if file_before is not None:
             try:
@@ -467,15 +472,26 @@ class AntigravityCredStore:
             raise DeckError("The outgoing sign-in changed.", "identity")
         if check_consent is not None:
             check_consent()
-        if mark_write is not None:
-            mark_write()
-        atomic_write(path, data)
+
+        def _before_replace() -> None:
+            if (self.use_keychain and self._get_keychain() is not None) or self.read_file_raw() != file_before:
+                raise DeckError("The outgoing sign-in changed.", "identity")
+            if check_consent is not None:
+                check_consent()
+            if mark_write is not None:
+                mark_write()
+
+        atomic_write(path, data, before_replace=_before_replace)
 
     def write(self, tx, doc: dict, *, expected_outgoing=_UNSET, before_mutate=None,
-              check_consent=None, mark_write=None, preserve_primary=None, preserve_fallback=None) -> None:
+              check_consent=None, mark_write=None, unmark_write=None,
+              preserve_primary=None, preserve_fallback=None) -> None:
         """Writes `doc` as the live sign-in through `tx` (supports DryRun). Preserves exact outgoing primary and
-        fallback snapshots before `tx.save()`, re-checks processes and live stability after `tx.save()` (with live
-        comparison and pure clock consent check immediately before mutation), and calls `mark_write` before writing."""
+        fallback snapshots before `tx.save()`, then runs `before_mutate -> live compare -> before_mutate ->
+        live compare -> check_consent` (with `before_replace` staging + F_FULLFSYNC before the final file
+        check and `os.replace`, and `replace=False` create-only on signed-out Keychain switches). Because macOS
+        has no cross-resource transaction spanning libproc, Keychain and rename, a session starting during the
+        final cached read or a Keychain write between get and set remains an accepted OS boundary."""
         data = json_bytes(doc)
         if len(data) > MAX_TOKEN_BYTES:
             raise DeckError("Antigravity's token file is too large to write safely.", "unsupported")
@@ -495,7 +511,7 @@ class AntigravityCredStore:
             text = encode_keyring(doc)
             self._check_keychain_pair(before, text)
             self._write_keychain(tx, text, before, file_before, before_mutate, check_consent, mark_write,
-                                 preserve_primary, preserve_fallback)
+                                 unmark_write, preserve_primary, preserve_fallback)
             return
         file_before = self.read_file_raw()
         self._check_expected("file", file_before, expected_outgoing)
@@ -653,11 +669,12 @@ class Antigravity:
         return doc
 
     def restore(self, profile, tx, *, expected_outgoing=_UNSET, before_mutate=None, check_consent=None,
-                mark_write=None, preserve_primary=None, preserve_fallback=None) -> None:
+                mark_write=None, unmark_write=None, preserve_primary=None, preserve_fallback=None) -> None:
         if not is_complete_login(profile):
             raise DeckError("The saved Antigravity sign-in is incomplete.", "identity")
         self.store.write(tx, profile, expected_outgoing=expected_outgoing,
-                         before_mutate=before_mutate, check_consent=check_consent, mark_write=mark_write,
+                         before_mutate=before_mutate, check_consent=check_consent,
+                         mark_write=mark_write, unmark_write=unmark_write,
                          preserve_primary=preserve_primary, preserve_fallback=preserve_fallback)
 
     def _run_usage(self, home: Path, *, isolated: bool) -> dict:

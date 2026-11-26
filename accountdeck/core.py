@@ -63,9 +63,11 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def atomic_write(path, data):
+def atomic_write(path, data, *, before_replace=None):
     """Replaces `path` with `data` durably: the bytes reach the disk (F_FULLFSYNC, which a plain fsync
-    does not guarantee on macOS) before the rename, and the rename itself is synced through the folder."""
+    does not guarantee on macOS) before the rename, and the rename itself is synced through the folder.
+    If `before_replace` is given, it runs after F_FULLFSYNC and immediately before `os.replace`; raising
+    aborts the replacement cleanly and removes the temporary file."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=".write-", dir=path.parent)
@@ -74,6 +76,8 @@ def atomic_write(path, data):
             stream.write(data)
             stream.flush()
             fcntl.fcntl(stream.fileno(), fcntl.F_FULLFSYNC)
+        if before_replace is not None:
+            before_replace()
         os.replace(name, path)
         directory = os.open(path.parent, os.O_RDONLY)
         try:
