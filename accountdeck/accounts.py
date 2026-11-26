@@ -314,8 +314,10 @@ class AccountService:
         remaining = mod.expires_in(profile, now)
         if active and provider == "antigravity" and read_only:
             live_doc = adapter.live_document()
-            rem = mod.expires_in(live_doc, now) if mod.is_complete_login(live_doc) else -1
-            if not mod.is_complete_login(live_doc) or (rem is not None and rem < FRESH_MARGIN):
+            if not mod.is_complete_login(live_doc) or mod.identity_key(live_doc) != account["identity"]:
+                return Reading(usage=None, checked=now), "live"
+            rem = mod.expires_in(live_doc, now)
+            if rem is not None and rem < FRESH_MARGIN:
                 return Reading(usage=None, checked=now), "live"
             reading = adapter.usage(live_doc, read_only=True, account=key)
             if reading.credential == "reauth_required":
@@ -452,19 +454,22 @@ class AccountService:
         try:
             if provider in ROTATING:
                 adapter = self.providers[provider]
+                mod = ROTATING[provider][0]
                 live = adapter.active_identity()
                 if live.status != "ok" or live.identity != row["identity"]:
                     return "identity"
-                doc = adapter.live_document()
+                need_doc = row["label"] is None or (provider == "antigravity" and read_only)
+                doc = adapter.live_document() if need_doc else None
+                if need_doc and (not isinstance(doc, dict) or mod.identity_key(doc) != row["identity"]):
+                    return "identity"
                 if row["label"] is None:
                     try:
-                        info = adapter.identity(doc or {})
+                        info = adapter.identity(doc)
                         row.update(label=default_label(info["email"], provider), email=info["email"] or None,
                                    plan=info.get("plan") or row["plan"])
                     except DeckError:
                         pass
                 if provider == "antigravity" and read_only:
-                    mod = ROTATING[provider][0]
                     rem = mod.expires_in(doc, now) if mod.is_complete_login(doc) else -1
                     if not mod.is_complete_login(doc) or (rem is not None and rem < FRESH_MARGIN):
                         return "skipped"

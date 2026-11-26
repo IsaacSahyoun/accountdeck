@@ -219,26 +219,43 @@ def classify(rows, paths) -> dict[str, list[ProcessInfo]]:
     return grouped
 
 
-def antigravity_exe_path(paths) -> str | None:
-    """Resolved path to the Antigravity CLI binary when installed, so symlinked or differently named
-    native binaries are still recognised as Antigravity sessions."""
+_seen_agy_bins: dict[str, list[str]] = {}
+
+
+def antigravity_exe_paths(paths) -> frozenset[str]:
+    """Current and previously seen Antigravity binary paths (unresolved and resolved) for `paths.home`,
+    so symlinked, differently named, or superseded native binaries match in O(1) without per-PID realpath."""
+    home_key = str(getattr(paths, "home", ""))
+    found: list[str] = []
     try:
-        return os.path.realpath(facts_mac.antigravity_exe(paths))
+        exe = facts_mac.antigravity_exe(paths)
+        raw = str(exe)
+        real = os.path.realpath(exe)
+        found = [raw, real] if real != raw else [raw]
     except (DeckError, OSError, AttributeError):
-        return None
+        pass
+    with _registry_lock:
+        seen = _seen_agy_bins.setdefault(home_key, [])
+        for item in found:
+            if item not in seen:
+                seen.append(item)
+        if len(seen) > 16:
+            del seen[:-16]
+        return frozenset(seen)
 
 
-def is_antigravity_path(path: str | None, agy_bin: str | None) -> bool:
-    return bool(agy_bin and path and (str(path) == agy_bin or os.path.realpath(str(path)) == agy_bin))
+def is_antigravity_path(path: str | None, agy_bins: frozenset[str] | None) -> bool:
+    return bool(agy_bins and path and str(path) in agy_bins)
 
 
-def with_kinds(rows, paths) -> list[ProcessInfo]:
+def with_kinds(rows, paths, *, agy_bins: frozenset[str] | None = None) -> list[ProcessInfo]:
     """`rows` with their `kind` set."""
-    agy_bin = antigravity_exe_path(paths)
-    return [replace(row, kind=_kind(row, paths, agy_bin=agy_bin)) for row in rows]
+    if agy_bins is None:
+        agy_bins = antigravity_exe_paths(paths)
+    return [replace(row, kind=_kind(row, paths, agy_bins=agy_bins)) for row in rows]
 
 
-def _kind(row: ProcessInfo, paths, *, agy_bin: str | None = None) -> str:
+def _kind(row: ProcessInfo, paths, *, agy_bins: frozenset[str] | None = None) -> str:
     name = row.name.lower()
     if name in NOT_A_SESSION_NAMES:
         return "other"
@@ -265,7 +282,7 @@ def _kind(row: ProcessInfo, paths, *, agy_bin: str | None = None) -> str:
         except ValueError:
             words = []
         return "muse_host" if len(words) > 1 and words[1] == "serve" else "muse_session"
-    if name in AGY_NAMES or is_antigravity_path(row.path, agy_bin):
+    if name in AGY_NAMES or is_antigravity_path(row.path, agy_bins):
         try:
             words = shlex.split(row.cmdline or "")
         except ValueError:

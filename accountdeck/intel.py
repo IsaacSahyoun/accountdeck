@@ -197,7 +197,8 @@ def _reset_credits(usage):
 
 
 def _raw_windows(usage):
-    return [{"key": r["key"], "used": _number(r.get("used")), "reset": _number(r.get("reset"))}
+    return [{"key": r["key"], "used": _number(r.get("used")), "reset": _number(r.get("reset")),
+             **({"disabled": True} if r.get("disabled") is True else {})}
             for r in usage.get("raw_windows") or () if isinstance(r, dict) and _text(r.get("key"))]
 
 

@@ -253,7 +253,7 @@ class Engine:
             self.recovery = self._scan_recovery()
 
     # ---- who is signed in ----
-    def sense_active(self):
+    def sense_active(self, *, fresh=False):
         """Reads which account each provider is signed in to (read-only) and tracks the unsaved one."""
         changed = False
         with self._sense_lock:
@@ -264,7 +264,7 @@ class Engine:
                         identity = self.cli.mirror()
                         known = True
                     else:
-                        found = adapter.active_identity()
+                        found = adapter.active_identity(fresh=True) if (fresh and name == "antigravity") else adapter.active_identity()
                         known, identity = found.status != "unknown", found.identity if found.status == "ok" else None
                 except DeckError as exc:
                     known, identity = name == "claude_cli" and exc.code == "login_needed", None
@@ -445,6 +445,8 @@ class Engine:
         if not self.runner.busy:
             # A stuck enrollment must not stop every account's reads.
             phase("enrollment", self.cli.poll_enrollment, event="cli.enrollment_failed")
+            if self.owns_login:
+                phase("agy_work", workfolders.sweep_antigravity_logins, self)
         phase("status", self._poll_status, now)
         phase("schedule", self._schedule, now)
         phase("slow", self._refresh_slow, now)

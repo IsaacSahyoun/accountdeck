@@ -35,7 +35,7 @@ from ..procs import (
     AGY_KINDS, CHANGED_MESSAGE, CMDLINE_NAMES, CODEX_APP_BUNDLE_IDS, DAEMON_EXIT_WAIT, DAEMON_START_WAIT,
     DAEMON_STOP_MARGIN, DEVNULL, INSPECTED_NAMES, KINDS, MUSE_KINDS, REMEMBERED_LIMIT, SAFE_MODE_MESSAGE,
     ConsentToken, ProcessController, ProcessInfo, _check_spawn_target, _family_attribution, _is_owned_pid,
-    _is_registered, _log, _refusal, antigravity_exe_path, filetime, is_antigravity_path, is_code_child_path,
+    _is_registered, _log, _refusal, antigravity_exe_paths, filetime, is_antigravity_path, is_code_child_path,
     is_test_owned_path, process_name, with_kinds)
 from . import libproc
 from .libproc import OS_ERROR, bundle_family, valid_pid
@@ -87,7 +87,7 @@ class MacProcessController(ProcessController):
         return bool(ctime) and (self.owned.get(pid) == ctime or _is_owned_pid(pid, ctime))
 
     # ---- rows ----
-    def _row(self, pid: int, path: str | None = None, *, agy_bin: str | None = None) -> ProcessInfo | None:
+    def _row(self, pid: int, path: str | None = None, *, agy_bins: frozenset[str] | None = None) -> ProcessInfo | None:
         """One row; None when the process has exited. A process macOS will not describe keeps start time 0
         and family "?" (unknown identity)."""
         lib = libproc.api()
@@ -105,7 +105,7 @@ class MacProcessController(ProcessController):
             return None
         ctime = info.ctime
         command = None
-        if ctime and (name.lower() in CMDLINE_NAMES or is_antigravity_path(path, agy_bin)):
+        if ctime and (name.lower() in CMDLINE_NAMES or is_antigravity_path(path, agy_bins)):
             argv = libproc.parse_procargs2(lib.procargs(pid))
             command = shlex.join(argv) if argv is not None else None
         if ctime:
@@ -117,9 +117,9 @@ class MacProcessController(ProcessController):
         family = bundle_family(path) if path and ctime else "?"
         return ProcessInfo(pid, info.ppid, name, path, ctime, family, command)
 
-    def _relevant(self, name: str, path: str | None, *, agy_bin: str | None = None) -> bool:
+    def _relevant(self, name: str, path: str | None, *, agy_bins: frozenset[str] | None = None) -> bool:
         """Whether a process is one of Codex's, Muse's or Antigravity's: by name, binary path, or app bundle."""
-        if name.lower() in INSPECTED_NAMES or is_antigravity_path(path, agy_bin):
+        if name.lower() in INSPECTED_NAMES or is_antigravity_path(path, agy_bins):
             return True
         if not path or ".app/" not in path.lower():
             return False
@@ -129,7 +129,7 @@ class MacProcessController(ProcessController):
     def snapshot(self) -> list[ProcessInfo]:
         started = time.perf_counter()
         synthetic = self.paths.mode != "live"
-        agy_bin = antigravity_exe_path(self.paths)
+        agy_bins = antigravity_exe_paths(self.paths)
         lib = libproc.api()
         buffer = ctypes.create_string_buffer(libproc.PATH_MAX)
         rows = []
@@ -142,10 +142,10 @@ class MacProcessController(ProcessController):
                 name = process_name(path)
             if not name:
                 continue
-            inspected = self._relevant(name, path, agy_bin=agy_bin)
+            inspected = self._relevant(name, path, agy_bins=agy_bins)
             if not (inspected or (synthetic and (pid in self.owned or _is_registered(pid)))):
                 continue
-            row = self._row(pid, path, agy_bin=agy_bin)
+            row = self._row(pid, path, agy_bins=agy_bins)
             if row is None:
                 continue
             if synthetic:
@@ -156,7 +156,7 @@ class MacProcessController(ProcessController):
                 if family:
                     row = replace(row, family=family)
             rows.append(row)
-        rows = with_kinds(rows, self.paths)
+        rows = with_kinds(rows, self.paths, agy_bins=agy_bins)
         self._log_snapshot(rows, (time.perf_counter() - started) * 1000)
         return rows
 

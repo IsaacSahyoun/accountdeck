@@ -124,13 +124,19 @@ class FileSwitch(Operation):
         if is_frozen(self.target):
             raise DeckError("This account's sign-in belongs to another computer.", "read_only")
 
+    def live_identity(self):
+        return self.adapter.active_identity()
+
+    def write_profile(self, profile, tx):
+        self.adapter.restore(profile, tx)
+
     def sessions_closed(self, look, replan):
         """Waits until the client has no session open (waiting.for_sessions), then checks again that the
         outgoing sign-in, the ownership of the logins and the confirmation still hold. Returns what `look()`
         saw last."""
         engine = self.ctx.engine
         seen = waiting.for_sessions(self, self.client, look, replan)
-        engine.sense_active()
+        engine.sense_active(fresh=True)
         if not engine.identity_known[self.provider] or engine.active_identity[self.provider] != self.claimed.entry["identity"]:
             raise DeckError("The outgoing sign-in changed. Review the switch again.", "identity")
         if engine.read_only:
@@ -146,7 +152,7 @@ class FileSwitch(Operation):
         ctx, engine, client = self.ctx, self.ctx.engine, self.login_file()
         if client.running():
             raise DeckError(f"{self.client} started again. Nothing was changed.", "busy")
-        active = self.adapter.active_identity()
+        active = self.live_identity()
         if active.status == "unknown" or active.identity != self.claimed.entry["identity"]:
             raise DeckError("The outgoing sign-in changed.", "identity")
         profile = ctx.vault.get(self.account)
@@ -158,7 +164,7 @@ class FileSwitch(Operation):
         self.tx = FileTransaction(ctx.vault, engine.roots())
         self.tx.doc.update(provider=self.provider, purpose="switch", outgoing=self.claimed.entry["identity"],
                            target=self.target["identity"])
-        self.adapter.restore(profile, self.tx)
+        self.write_profile(profile, self.tx)
         return profile
 
     def confirmed(self, reading, unsure) -> str:

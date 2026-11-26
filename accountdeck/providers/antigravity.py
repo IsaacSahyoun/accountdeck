@@ -20,6 +20,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import tempfile
 import time
@@ -65,6 +66,7 @@ TIMEOUT_MESSAGE = "Antigravity took too long to report usage. Try again shortly.
 API_KEY_MESSAGE = "Antigravity is using an API key or ADC credentials, not a Google account sign-in."
 INCOMPLETE_MESSAGE = "The Antigravity sign-in has no usable tokens."
 
+_UNSET = object()
 _REAUTH_HINTS = (
     "not signed in", "not logged in", "invalid_grant", "token has been expired or revoked",
     "token revoked", "re-authenticate", "reauthenticate", "unauthorized",
@@ -73,11 +75,11 @@ _REAUTH_HINTS = (
 _RATE_HINTS = ("rate limit", "rate_limit", "too many requests", "resource_exhausted")
 _NETWORK_HINTS = (
     "connection refused", "connection reset", "no such host", "network is unreachable",
-    "dns", "timed out", "timeout", "deadline exceeded", "eof", "offline", "dial tcp",
-    "could not resolve", "temporary failure",
+    "dns", "timed out", "timeout", "deadline exceeded", "unexpected eof", "network offline",
+    "no internet", "dial tcp", "could not resolve", "temporary failure",
 )
-_HTTP_401 = re.compile(r"(?<![:.0-9])401(?![0-9])")
-_HTTP_429 = re.compile(r"(?<![:.0-9])429(?![0-9])")
+_HTTP_401 = re.compile(r'(?:(?:\b(?:http|status|code|error)\b["\']?\s*[:=]\s*)|(?<![\w./:-]))401(?![\w./-])')
+_HTTP_429 = re.compile(r'(?:(?:\b(?:http|status|code|error)\b["\']?\s*[:=]\s*)|(?<![\w./:-]))429(?![\w./-])')
 
 
 def cleared_env(*, isolated=False) -> tuple[str, ...]:
@@ -197,6 +199,8 @@ def without_refresh(doc) -> dict:
 
 def _keychain_error(exc) -> DeckError:
     reason = getattr(exc, "reason", "failed")
+    if reason == "too_large":
+        return DeckError(TOO_LARGE, "unsupported")
     if reason == "unsupported":
         return DeckError(str(exc), "unsupported")
     return DeckError(KEYCHAIN_UNAVAILABLE, "busy" if reason in ("locked", "timeout") else "vault")
@@ -216,6 +220,28 @@ class AntigravityCredStore:
     def token_path(self) -> Path:
         return Path(self.paths.antigravity_config) / TOKEN_FILE
 
+    def check_token_path(self) -> Path:
+        """Validates `token_path` is inside `antigravity_config` and not a symlink, without masking EACCES."""
+        root = Path(self.paths.antigravity_config).resolve()
+        path = self.token_path
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            if not path.parent.resolve().is_relative_to(root):
+                raise DeckError("Antigravity's token file is outside the permitted folder.", "safety") from None
+            return path
+        except OSError:
+            raise DeckError("Antigravity's token file could not be read.", "identity") from None
+        if stat.S_ISLNK(st.st_mode) or not path.resolve().is_relative_to(root):
+            raise DeckError("Antigravity's token file is outside the permitted folder.", "safety")
+        return path
+
+    def fits_keychain(self, text: str) -> bool:
+        """True when `text` fits the stdin-only `security -i` transport (both raw cap and escaped line length)."""
+        return (isinstance(text, str) and len(text) <= MAX_KEYCHAIN_VALUE
+                and keychain.fits_stdin(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, text,
+                                        keychain=self.keychain, replace=True))
+
     def _get_keychain(self) -> str | None:
         if not self.use_keychain:
             return None
@@ -228,10 +254,11 @@ class AntigravityCredStore:
         return self._get_keychain()
 
     def read_file_raw(self) -> bytes | None:
-        if not self.token_path.exists():
-            return None
+        path = self.check_token_path()
         try:
-            return self.token_path.read_bytes()
+            return path.read_bytes()
+        except FileNotFoundError:
+            return None
         except OSError:
             raise DeckError("Antigravity's token file could not be read.", "identity") from None
 
@@ -239,7 +266,9 @@ class AntigravityCredStore:
         if not self.use_keychain:
             return False
         before = self._get_keychain()
-        return not (before is None and self.token_path.exists())
+        if before is not None:
+            return True
+        return self.read_file_raw() is None
 
     def read_raw(self) -> tuple[str, str | bytes] | None:
         """Returns ('keychain', text) or ('file', bytes), or None when signed out. Fails closed when
@@ -267,44 +296,94 @@ class AntigravityCredStore:
             raise DeckError("Antigravity's token file is not a JSON object.", "identity")
         return doc
 
-    def write(self, tx, doc: dict) -> None:
+    def _check_expected(self, kind: str, raw: str | bytes | None, expected_outgoing) -> None:
+        if expected_outgoing is _UNSET:
+            return
+        if raw is None:
+            actual = None
+        else:
+            try:
+                doc = decode_keyring(raw) if kind == "keychain" else json.loads(bytes(raw).decode("utf-8-sig"))
+            except (DeckError, ValueError, UnicodeDecodeError):
+                raise DeckError("The outgoing sign-in changed.", "identity") from None
+            if not isinstance(doc, dict):
+                raise DeckError("The outgoing sign-in changed.", "identity")
+            if auth_method(doc) in _API_AUTH_METHODS:
+                raise DeckError(API_KEY_MESSAGE, "unsupported")
+            actual = identity_key(doc)
+        if actual != expected_outgoing:
+            raise DeckError("The outgoing sign-in changed.", "identity")
+
+    def _check_keychain_pair(self, before: str | None, target_text: str) -> None:
+        if not self.fits_keychain(target_text):
+            raise DeckError(TOO_LARGE, "unsupported")
+        if before is not None:
+            if not self.fits_keychain(before):
+                raise DeckError(TOO_LARGE, "unsupported")
+            try:
+                before_doc = decode_keyring(before)
+            except DeckError:
+                before_doc = None
+            if is_complete_login(before_doc) and not self.fits_keychain(encode_keyring(before_doc)):
+                raise DeckError(TOO_LARGE, "unsupported")
+
+    def _write_keychain(self, tx, text: str, before: str | None, file_before: bytes | None,
+                        before_mutate) -> None:
+        tx.doc.setdefault("keychain_changes", []).append({
+            "service": KEYCHAIN_SERVICE, "account": KEYCHAIN_ACCOUNT,
+            "before": before, "after": digest(text.encode("ascii")),
+        })
+        if file_before is not None:
+            path = tx.check(self.check_token_path())
+            tx.doc.setdefault("changes", []).append({
+                "path": str(path), "before": base64.b64encode(file_before).decode("ascii"), "after": None,
+            })
+        tx.save()
+        if before_mutate is not None:
+            before_mutate()
+        try:
+            keychain.set(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, text, keychain=self.keychain, replace=True,
+                         stdin_only=True)
+        except keychain.KeychainError as exc:
+            raise _keychain_error(exc) from None
+        if file_before is not None:
+            try:
+                current_file = self.read_file_raw()
+                if current_file == file_before:
+                    self.token_path.unlink(missing_ok=True)
+                elif current_file is not None:
+                    diagnostics.log("antigravity.stale_file_changed", "warning")
+            except (DeckError, OSError) as exc:
+                diagnostics.log("antigravity.stale_file_unlink_failed", "warning", detail=str(exc))
+
+    def write(self, tx, doc: dict, *, expected_outgoing=_UNSET, before_mutate=None) -> None:
         """Writes `doc` as the live sign-in through `tx` (supports DryRun). In Keychain mode, records any
-        fallback file's before-bytes in the same transaction before writing Keychain, then removes the stale file."""
+        fallback file's before-bytes in the same transaction before writing Keychain, then removes the stale file
+        only if its bytes still match what was backed up."""
         data = json_bytes(doc)
         if not hasattr(tx, "doc"):
             tx.write(self.token_path, data)
-            if self.uses_keychain_for_write() and len(encode_keyring(doc)) > MAX_KEYCHAIN_VALUE:
-                raise DeckError(TOO_LARGE, "unsupported")
+            if self.uses_keychain_for_write():
+                self._check_keychain_pair(self._get_keychain(), encode_keyring(doc))
             return
         if self.use_keychain:
             before = self._get_keychain()
-            if before is None and self.token_path.exists():
+            file_before = self.read_file_raw()
+            if before is None and file_before is not None:
+                self._check_expected("file", file_before, expected_outgoing)
+                if before_mutate is not None:
+                    before_mutate()
                 tx.write(self.token_path, data)
                 return
+            self._check_expected("keychain", before, expected_outgoing)
             text = encode_keyring(doc)
-            if len(text) > MAX_KEYCHAIN_VALUE:
-                raise DeckError(TOO_LARGE, "unsupported")
-            file_before = self.read_file_raw()
-            tx.doc.setdefault("keychain_changes", []).append({
-                "service": KEYCHAIN_SERVICE, "account": KEYCHAIN_ACCOUNT,
-                "before": before, "after": digest(text.encode("ascii")),
-            })
-            if file_before is not None:
-                path = tx.check(self.token_path)
-                tx.doc.setdefault("changes", []).append({
-                    "path": str(path), "before": base64.b64encode(file_before).decode("ascii"), "after": None,
-                })
-            tx.save()
-            try:
-                keychain.set(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, text, keychain=self.keychain, replace=True)
-            except keychain.KeychainError as exc:
-                raise _keychain_error(exc) from None
-            if file_before is not None:
-                try:
-                    self.token_path.unlink(missing_ok=True)
-                except OSError as exc:
-                    diagnostics.log("antigravity.stale_file_unlink_failed", "warning", detail=str(exc))
+            self._check_keychain_pair(before, text)
+            self._write_keychain(tx, text, before, file_before, before_mutate)
             return
+        file_before = self.read_file_raw()
+        self._check_expected("file", file_before, expected_outgoing)
+        if before_mutate is not None:
+            before_mutate()
         tx.write(self.token_path, data)
 
     def clear_keychain(self) -> None:
@@ -315,26 +394,28 @@ class AntigravityCredStore:
         except keychain.KeychainError as exc:
             raise _keychain_error(exc) from None
 
-    def write_keychain_raw(self, text: str) -> None:
+    def write_keychain_raw(self, text: str, *, allow_long: bool = False) -> None:
         if not self.use_keychain:
             return
-        if len(text) > MAX_KEYCHAIN_VALUE:
+        if not allow_long and not self.fits_keychain(text):
             raise DeckError(TOO_LARGE, "unsupported")
         try:
-            keychain.set(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, text, keychain=self.keychain, replace=True)
+            keychain.set(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, text, keychain=self.keychain, replace=True,
+                         stdin_only=not allow_long)
         except keychain.KeychainError as exc:
             raise _keychain_error(exc) from None
 
 
 def classify_failure(rc: int | None, text: str) -> ProviderError:
-    """Classifies a non-zero or failed `agy --print /usage` run into a ProviderError."""
+    """Classifies a non-zero or failed `agy --print /usage` run into a ProviderError.
+    Explicit authentication rejections and rate limits take precedence over prose network words."""
     low = (text or "").lower()
-    if any(hint in low for hint in _NETWORK_HINTS):
-        return ProviderError("network", detail="network", meta={"class": "network"})
     if any(hint in low for hint in _REAUTH_HINTS) or _HTTP_401.search(low):
         return ProviderError("refresh_rejected", message=REJECTED_MESSAGE, detail="auth", meta={"class": "4xx"})
     if any(hint in low for hint in _RATE_HINTS) or _HTTP_429.search(low):
         return ProviderError("rate_limited", retry_after=900, detail="rate_limited", meta={"class": "429"})
+    if any(hint in low for hint in _NETWORK_HINTS):
+        return ProviderError("network", detail="network", meta={"class": "network"})
     return ProviderError("codex", message=UNAVAILABLE_MESSAGE, detail=f"exit_{rc}", meta={"class": "other"})
 
 
@@ -402,9 +483,18 @@ class Antigravity:
             raise DeckError("This Antigravity sign-in has no account email.", "identity")
         return {"identity": ident, "email": email_of(doc) or "", "plan": usage.antigravity_plan(doc), "org": ""}
 
+    def _token_missing(self) -> bool:
+        try:
+            os.lstat(self.token_path)
+            return False
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+
     def active_identity(self, *, fresh: bool = False) -> ActiveIdentity:
         if (self.store.use_keychain and self.store.keychain is None
-                and not self.token_path.exists() and self.executable() is None):
+                and self._token_missing() and self.executable() is None):
             return ActiveIdentity("absent")
         until, reason = self._kc_backoff
         if not fresh and until and self.clock() < until:
@@ -441,10 +531,10 @@ class Antigravity:
             raise DeckError(INCOMPLETE_MESSAGE, "login_needed")
         return doc
 
-    def restore(self, profile, tx) -> None:
+    def restore(self, profile, tx, *, expected_outgoing=_UNSET, before_mutate=None) -> None:
         if not is_complete_login(profile):
             raise DeckError("The saved Antigravity sign-in is incomplete.", "identity")
-        self.store.write(tx, profile)
+        self.store.write(tx, profile, expected_outgoing=expected_outgoing, before_mutate=before_mutate)
 
     def _run_usage(self, home: Path, *, isolated: bool) -> dict:
         if self.procs is None:

@@ -346,7 +346,10 @@ def _agy_shape(bid, span_name, group_name, used):
     name = group_name or title(bid)
     kind = "model" if used is not None else "other"
     if minutes is None:
-        return (kind, name, name, name if kind == "model" else None, None)
+        trimmed = bid.lower().removeprefix(group_name.lower() + "-") if group_name else bid
+        own = title(trimmed) or title(bid)
+        label = f"{group_name} {own}" if group_name and own.lower() != group_name.lower() else (group_name or own)
+        return (kind, label, label, name if kind == "model" else None, None)
     slot = "secondary" if minutes == WEEKLY_MINUTES else "primary"
     span_lbl, span_short = _span_label(minutes, slot), _span_short(minutes, slot)
     return (kind, f"{name} {span_lbl[0].lower()}{span_lbl[1:]}", f"{name} {span_short}",
@@ -381,7 +384,8 @@ def antigravity_usage(data, *, now=None):
                 reset = None
             wid = f"antigravity:{bid}"
             disabled = bucket.get("disabled") is True
-            raw.append({"key": wid, "used": used, "reset": reset, **({"disabled": True} if disabled else {})})
+            raw.append({"key": wid, "used": None if disabled else used, "reset": reset,
+                        **({"disabled": True} if disabled else {})})
             if disabled:
                 continue
             kind, label, short, model, minutes = _agy_shape(bid, _text(bucket.get("window")) or "", group_name, used)

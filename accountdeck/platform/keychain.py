@@ -150,17 +150,35 @@ def get_raw(service: str, account: str, *, keychain=None) -> bytes | None:
     return decode_w(out)
 
 
-def set(service: str, account: str, value: str, *, keychain=None, replace: bool = True) -> None:  # noqa: A001
+def _add_line(service: str, account: str, value: str, path: Path | None, replace: bool) -> str:
+    return " ".join(["add-generic-password", *(["-U"] if replace else []), "-a", quote(account),
+                     "-s", quote(service), "-w", quote(value), *[quote(str(p)) for p in _tail(path)]])
+
+
+def fits_stdin(service: str, account: str, value: str, *, keychain=None, replace: bool = True) -> bool:
+    """True when `set(..., stdin_only=True)` can send `value` over `security -i` stdin without argv fallback."""
+    if not isinstance(value, str) or len(value) > MAX_VALUE or not _TEXT.fullmatch(value):
+        return False
+    if _reads_back_as_hex(value.encode("ascii")):
+        return False
+    path = None if keychain is None else Path(keychain)
+    return len(_add_line(service, account, value, path, replace)) <= MAX_LINE
+
+
+def set(service: str, account: str, value: str, *, keychain=None, replace: bool = True,  # noqa: A001
+        stdin_only: bool = False) -> None:
     """Stores `value` (printable ASCII) through `security -i` on stdin. With `replace=False` an existing
     item is left alone and KeychainError("duplicate") is raised (rc 45): two processes creating the same
-    key at once then keep the first one's value."""
+    key at once then keep the first one's value. With `stdin_only=True`, values whose escaped `security -i`
+    line exceeds MAX_LINE raise KeychainError("too_large") instead of falling back to `-X` argv."""
     path = check_keychain(keychain)
     check_item(service, account, value)
     if _reads_back_as_hex(value.encode("ascii")):
         raise DeckError("A keychain value made only of hex digits would read back differently.", "invalid")
-    line = " ".join(["add-generic-password", *(["-U"] if replace else []), "-a", quote(account),
-                     "-s", quote(service), "-w", quote(value), *[quote(str(p)) for p in _tail(path)]])
+    line = _add_line(service, account, value, path, replace)
     if len(line) > MAX_LINE:
+        if stdin_only:
+            raise KeychainError("That keychain value is too large to send safely over stdin.", "too_large")
         _set_long(service, account, value.encode("ascii"), path, replace)
         return
     rc, _out, err = _run(["-i"], path, stdin=(line + "\n").encode("ascii"))
