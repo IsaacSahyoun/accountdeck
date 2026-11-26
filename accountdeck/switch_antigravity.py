@@ -842,7 +842,8 @@ class AntigravitySwitch(FileSwitch):
         ctx = self.ctx
         if processes(ctx)[1].pairs:
             raise DeckError(
-                "Antigravity started while its sign-in was being changed. Close it, then press Recover.", "busy")
+                "Antigravity started while its sign-in was being changed. "
+                "Close it; press Recover if shown, otherwise try the switch again.", "busy")
         target_id = self.target["identity"]
         if ctx.antigravity.active_identity(fresh=True).identity != target_id:
             raise DeckError("Antigravity did not keep the selected sign-in.", "identity")
@@ -1100,7 +1101,7 @@ class Enrollment:
             return not self._try_quarantine(raw, mark=True)
         info = self.adapter.identity(profile)
         try:
-            disk = workfolders._read_marker(self.home, store=self.ctx.store)
+            disk = workfolders._read_marker(self.home, store=self.ctx.store, strict_store=True)
             was_rm = workfolders.was_removed(self.ctx.store, info["identity"], self._remove_seq)
             skip_save = was_rm or (isinstance(disk, dict) and disk.get("outcome") == "cancelled")
             if skip_save:

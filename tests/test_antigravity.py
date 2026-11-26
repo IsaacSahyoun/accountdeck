@@ -3258,11 +3258,18 @@ class KeychainStoreTest(unittest.TestCase):
                     spawned4.append(engine.procs.add_antigravity("agy_session"))
                 return res
 
+            orig_settle4 = switch_antigravity.settle_antigravity
+            guards_before_settle4 = []
+
+            def settle_hook4(*args, **kwargs):
+                guards_before_settle4.append(state4["guard_calls"])
+                return orig_settle4(*args, **kwargs)
+
             with mock.patch.object(keychain, "set", side_effect=set_late4), \
                  mock.patch.object(keychain, "delete", side_effect=del_hook4) as del_spy4, \
                  mock.patch.object(switch_antigravity, "processes", side_effect=procs_hook4), \
                  mock.patch.object(switch_antigravity, "settle_antigravity",
-                                   wraps=switch_antigravity.settle_antigravity) as settle_spy4:
+                                   side_effect=settle_hook4) as settle_spy4:
                 engine.action("switch", {"provider": "antigravity", "id": side_id,
                                          "plan_id": plan4["plan_id"], "consent": "now"})
                 self.assertTrue(engine.runner.wait(30), label)
@@ -3272,6 +3279,7 @@ class KeychainStoreTest(unittest.TestCase):
             self.assertEqual(engine.snapshot()["report"]["outcome"], "failed", label)
             self.assertEqual(settle_spy4.call_count, 1, label)
             if mode in ("kc_p1", "kc_p2"):
+                self.assertEqual(guards_before_settle4, [1 if mode == "kc_p1" else 2], label)
                 self.assertEqual(del_spy4.call_count, 0, label)
                 self.assertEqual(identity_key(agy.store.read()), "other@example.test", label)
                 self.assertEqual(recover_transactions(engine.vault), [], label)
@@ -3291,7 +3299,7 @@ class KeychainStoreTest(unittest.TestCase):
         #           pre-write `ps` after Pass-2 _get_keychain() (keychain.set already ran, so `other` stays live
         #           instead of being overwritten by keychain.set, and verify fails instead of committing)!
         #     (iv) agy starts DURING Pass-2 _get_keychain() -> caught by verify's post-write check, telling user
-        #          to close Antigravity and press Recover!
+        #          to close Antigravity and press Recover if shown (otherwise try the switch again)!
         from accountdeck.providers import antigravity as agy_mod
         orig_tx_save = FileTransaction.save
         for label, mode in (("agy-in-pass1-kc", "pass1_agy"), ("kc-changed-in-pass2-ps", "pass2_kc"),
@@ -3366,8 +3374,8 @@ class KeychainStoreTest(unittest.TestCase):
                 self.assertEqual(recover_transactions(engine.vault), [], label)
             else:
                 self.assertEqual(set_spy5a.call_count, 1, label)
-                self.assertIn("press recover", (rep5a.get("summary") or "").lower(), label)
-                self.assertNotIn("try again", (rep5a.get("summary") or "").lower(), label)
+                self.assertIn("press recover if shown", (rep5a.get("summary") or "").lower(), label)
+                self.assertIn("otherwise try the switch again", (rep5a.get("summary") or "").lower(), label)
                 self.assertEqual(len(recover_transactions(engine.vault)), 1, label)
                 self.assertEqual(run_recover()["outcome"], "success", label)
                 self.assertEqual(recover_transactions(engine.vault), [], label)
@@ -5710,6 +5718,7 @@ class EngineSwitchAndRecoveryTest(unittest.TestCase):
                 self.assertFalse(t_rm.is_alive())
             return orig_find3(provider, ident)
 
+        n_pre3 = len(engine.snapshot()["notices"])
         q_pre3 = set(vault_dir.glob("quarantine-*"))
         with mock.patch.object(self.procs, "cli_enrollment_exited", return_value=True), \
              mock.patch.object(engine.store, "find", side_effect=remove_before_find):
@@ -5718,6 +5727,9 @@ class EngineSwitchAndRecoveryTest(unittest.TestCase):
         self.assertFalse(home3.exists())
         self.assertIsNone(engine.store.find("antigravity", "race-missing@example.test"))
         self.assertEqual(len(set(vault_dir.glob("quarantine-*")) - q_pre3), 1)
+        notices3 = engine.snapshot()["notices"][n_pre3:]
+        self.assertTrue(any("finished for a removed account" in n["message"].lower() for n in notices3))
+        self.assertFalse(any("could not be saved automatically" in n["message"].lower() for n in notices3))
 
         # 4. Sweep existing-row inner was_removed re-check under account lock (real two-thread remove+readd
         #    during blocking startup sweep): another thread removes AND re-adds right AFTER outer was_removed
@@ -5751,6 +5763,7 @@ class EngineSwitchAndRecoveryTest(unittest.TestCase):
                 self.assertFalse(t_re.is_alive())
             return orig_find3(provider, ident)
 
+        n_pre4 = len(engine.snapshot()["notices"])
         q_pre4 = set(vault_dir.glob("quarantine-*"))
         with mock.patch.object(self.procs, "cli_enrollment_exited", return_value=True), \
              mock.patch.object(engine.store, "find", side_effect=remove_and_readd_at_find):
@@ -5760,6 +5773,9 @@ class EngineSwitchAndRecoveryTest(unittest.TestCase):
         self.assertFalse(home4.exists())
         self.assertEqual(engine.vault.get(inner_new[0]), inner_v2)
         self.assertEqual(len(set(vault_dir.glob("quarantine-*")) - q_pre4), 1)
+        notices4 = engine.snapshot()["notices"][n_pre4:]
+        self.assertTrue(any("finished for a removed account" in n["message"].lower() for n in notices4))
+        self.assertFalse(any("could not be saved automatically" in n["message"].lower() for n in notices4))
 
         # 5. FrozenAccountError when vault.quarantine ALSO fails -> _quarantined_hash stays None,
         #    folder is NOT deleted (only copy preserved!), engine.login clears, and sweep quarantines later!
@@ -5813,7 +5829,7 @@ class EngineSwitchAndRecoveryTest(unittest.TestCase):
             self.assertFalse(home6.exists(), label)
 
     def test_r14_marker_read_error_nonblocking_lock_and_quarantine_notices(self):
-        from accountdeck import workfolders
+        from accountdeck import diagnostics, workfolders
         from accountdeck.platform import facts_mac
 
         engine = self.make()
@@ -5825,14 +5841,18 @@ class EngineSwitchAndRecoveryTest(unittest.TestCase):
         def fake_launch(home, *args, **kwargs):
             return {"term": "terminal", "started": time.time(), "pids": []}
 
-        # 1. Transient SQLite read error on `antigravity_pending_markers` MUST defer tick sweep (return 0)
-        #    instead of fabricating `{}` and adopting a different account from a SQLite-only cancelled folder!
+        # 1. Transient SQLite read error on `antigravity_pending_markers` MUST defer BOTH tick sweep and startup
+        #    sweep (leaving `agy-login-*` folders intact while still sweeping other kinds, and logging
+        #    `work.pending_markers_unreadable`) instead of fabricating `{}` and adopting a SQLite-only cancelled
+        #    folder! Direct `_read_marker` / `_keep` calls also fail closed on unreadable marker state.
         sql_dir = work / "agy-login-r14-sqlite-err"
         sql_tok = sql_dir / ".gemini" / "antigravity-cli" / TOKEN_FILE
         sql_tok.parent.mkdir(parents=True, exist_ok=True)
         diff_doc = antigravity_auth("r14-diff@example.test", now=NOW)
         atomic_write(sql_tok, json_bytes(diff_doc))
         atomic_write(sql_dir / workfolders.TERMINAL_MARKER, json_bytes({"term": "terminal", "exited": True}))
+        sibling_cookies = work / "cookies-r15-sibling"
+        sibling_cookies.mkdir(parents=True, exist_ok=True)
         engine.store.set_settings({
             "antigravity_pending_markers": {sql_dir.name: {"outcome": "cancelled", "exited": True}},
         })
@@ -5844,10 +5864,20 @@ class EngineSwitchAndRecoveryTest(unittest.TestCase):
             return orig_setting(key, default)
 
         with mock.patch.object(engine.store, "setting", side_effect=fail_pending_read), \
-             mock.patch.object(self.procs, "cli_enrollment_exited", return_value=True):
+             mock.patch.object(self.procs, "cli_enrollment_exited", return_value=True), \
+             mock.patch.object(diagnostics, "log_exception", wraps=diagnostics.log_exception) as log_spy1:
             self.assertEqual(workfolders.sweep_antigravity_logins(engine), 0)
-        self.assertTrue(sql_dir.exists())
-        self.assertIsNone(engine.store.find("antigravity", "r14-diff@example.test"))
+            self.assertTrue(sql_dir.exists())
+            self.assertIsNone(engine.store.find("antigravity", "r14-diff@example.test"))
+            self.assertEqual(workfolders.sweep(engine), 1)
+            self.assertFalse(sibling_cookies.exists())
+            self.assertTrue(sql_dir.exists())
+            self.assertIsNone(engine.store.find("antigravity", "r14-diff@example.test"))
+            self.assertEqual(workfolders._read_marker(sql_dir, store=engine.store), {"_invalid": True})
+            self.assertFalse(workfolders._keep(engine, "antigravity", sql_tok, root=sql_dir, is_login=True))
+            self.assertIsNone(engine.store.find("antigravity", "r14-diff@example.test"))
+        logged_events = [c.args[0] for c in log_spy1.call_args_list]
+        self.assertEqual(logged_events.count("work.pending_markers_unreadable"), 2)
         q_pre1 = set(vault_dir.glob("quarantine-*"))
         with mock.patch.object(self.procs, "cli_enrollment_exited", return_value=True):
             self.assertEqual(workfolders.sweep_antigravity_logins(engine), 1)
@@ -5855,26 +5885,32 @@ class EngineSwitchAndRecoveryTest(unittest.TestCase):
         self.assertIsNone(engine.store.find("antigravity", "r14-diff@example.test"))
         self.assertEqual(len(set(vault_dir.glob("quarantine-*")) - q_pre1), 1)
 
-        # 2. `was_removed` raising during cancel-login MUST NOT wedge Cancel or leave engine.login stuck:
-        #    clears engine.login, keeps folder, posts retry warning, and next sweep saves cleanly!
-        wrm_doc = antigravity_auth("r14-was-removed-err@example.test", now=NOW)
-        n_pre2 = len(engine.snapshot()["notices"])
-        with mock.patch.object(self.procs, "launch_antigravity_login", side_effect=fake_launch), \
-             mock.patch.object(self.procs, "cli_enrollment_exited", return_value=False):
-            self.act("add")
-            flow2 = engine.login["_flow"]
-            home2 = flow2.home
-            atomic_write(flow2.adapter.token_path, json_bytes(wrm_doc))
-            with mock.patch.object(workfolders, "was_removed", side_effect=RuntimeError("sqlite locked")):
-                self.act("cancel-login")
-        self.assertIsNone(engine.login)
-        self.assertTrue(home2.exists())
-        notices2 = engine.snapshot()["notices"][n_pre2:]
-        self.assertTrue(any("could not be saved yet" in n["message"].lower() for n in notices2))
-        with mock.patch.object(self.procs, "cli_enrollment_exited", return_value=True):
-            self.assertEqual(workfolders.sweep_antigravity_logins(engine), 1)
-        self.assertFalse(home2.exists())
-        self.assertIsNotNone(engine.store.find("antigravity", "r14-was-removed-err@example.test"))
+        # 2. `was_removed` OR `antigravity_pending_markers` raising during cancel-login MUST NOT wedge Cancel or
+        #    silently drop pending marker state: clears engine.login, keeps folder, posts retry warning, and next
+        #    sweep saves cleanly!
+        for label2, err_mode in (("was_removed", "was_removed"), ("pending_markers", "pending_markers")):
+            wrm_doc = antigravity_auth(f"r14-{err_mode}-err@example.test", now=NOW)
+            n_pre2 = len(engine.snapshot()["notices"])
+            with mock.patch.object(self.procs, "launch_antigravity_login", side_effect=fake_launch), \
+                 mock.patch.object(self.procs, "cli_enrollment_exited", return_value=False):
+                self.act("add")
+                flow2 = engine.login["_flow"]
+                home2 = flow2.home
+                atomic_write(flow2.adapter.token_path, json_bytes(wrm_doc))
+                if err_mode == "was_removed":
+                    with mock.patch.object(workfolders, "was_removed", side_effect=RuntimeError("sqlite locked")):
+                        self.act("cancel-login")
+                else:
+                    with mock.patch.object(engine.store, "setting", side_effect=fail_pending_read):
+                        self.act("cancel-login")
+            self.assertIsNone(engine.login, label2)
+            self.assertTrue(home2.exists(), label2)
+            notices2 = engine.snapshot()["notices"][n_pre2:]
+            self.assertTrue(any("could not be saved yet" in n["message"].lower() for n in notices2), label2)
+            with mock.patch.object(self.procs, "cli_enrollment_exited", return_value=True):
+                self.assertEqual(workfolders.sweep_antigravity_logins(engine), 1, label2)
+            self.assertFalse(home2.exists(), label2)
+            self.assertIsNotNone(engine.store.find("antigravity", f"r14-{err_mode}-err@example.test"), label2)
 
         # 3. Legacy `retry_hash` marker (pre-R13 upgrade, no `retry_identity_hash`) -> sweep still saves cleanly!
         leg_dir = work / "agy-login-r14-legacy-retry"
@@ -5981,6 +6017,36 @@ class EngineSwitchAndRecoveryTest(unittest.TestCase):
         self.assertNotIn(nb_dir.name, workfolders._SQLITE_DELETE_PENDING)
         self.assertNotIn(nb_dir.name, engine.store.setting("antigravity_pending_markers", {}) or {})
 
+        # 4c. Delete-queue error retry AND newer-marker protection:
+        #     (i) `clear_pending_marker` failing on `set_settings` queues `_SQLITE_DELETE_PENDING`, and the next
+        #         `sweep_antigravity_logins` deletes the stale SQLite entry;
+        #     (ii) `defer_marker` clears a queued delete for the same folder, AND `_delete_pending_sqlite_locked`
+        #          never removes a newer entry currently held in `_PENDING_MARKERS`!
+        err_del_dir = work / "agy-login-r15-del-err"
+        engine.store.set_settings({"antigravity_pending_markers": {err_del_dir.name: {"exited": True}}})
+        with mock.patch.object(engine.store, "set_settings", side_effect=RuntimeError("disk busy")):
+            workfolders.clear_pending_marker(err_del_dir, store=engine.store)
+        self.assertIn(err_del_dir.name, workfolders._SQLITE_DELETE_PENDING)
+        self.assertIn(err_del_dir.name, engine.store.setting("antigravity_pending_markers", {}) or {})
+        self.assertEqual(workfolders.sweep_antigravity_logins(engine), 0)
+        self.assertNotIn(err_del_dir.name, workfolders._SQLITE_DELETE_PENDING)
+        self.assertNotIn(err_del_dir.name, engine.store.setting("antigravity_pending_markers", {}) or {})
+
+        guard_dir = work / "agy-login-r15-del-guard"
+        guard_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            with workfolders._PENDING_LOCK:
+                workfolders._SQLITE_DELETE_PENDING.add(guard_dir.name)
+            self.assertTrue(workfolders.defer_marker(guard_dir, {"outcome": "cancelled"}, store=engine.store))
+            self.assertNotIn(guard_dir.name, workfolders._SQLITE_DELETE_PENDING)
+            with engine.store.lock:
+                workfolders._delete_pending_sqlite_locked(engine.store, [guard_dir.name])
+            stored_guard = (engine.store.setting("antigravity_pending_markers", {}) or {}).get(guard_dir.name)
+            self.assertEqual(stored_guard, {"outcome": "cancelled"})
+        finally:
+            workfolders.clear_pending_marker(guard_dir, store=engine.store)
+            shutil.rmtree(guard_dir, ignore_errors=True)
+
         # 5. Markerless `agy-login-*` folder past LAUNCH_GRACE: `_terminal_running` MUST NOT re-read SQLite!
         ml_dir = work / "agy-login-r14-markerless"
         ml_dir.mkdir(parents=True, exist_ok=True)
@@ -6009,30 +6075,43 @@ class EngineSwitchAndRecoveryTest(unittest.TestCase):
         self.assertFalse(ml_dir.exists())
 
         # 6a. Retry folder for existing account where vault already holds a FRESHER token (`_offer` -> "kept"):
-        #     quarantined WITHOUT false "could not be saved automatically" warning notice!
-        fresh_v1 = antigravity_auth("r14-kept@example.test", now=NOW)
-        fresh_v2 = antigravity_auth("r14-kept@example.test", now=NOW + 600)
-        kept_id = engine.accounts.save("antigravity", fresh_v2, self.agy.identity(fresh_v2), source="login")
-        with mock.patch.object(self.procs, "launch_antigravity_login", side_effect=fake_launch), \
-             mock.patch.object(self.procs, "cli_enrollment_exited", return_value=False):
-            self.act("add")
-            flow6a = engine.login["_flow"]
-            home6a = flow6a.home
-            atomic_write(flow6a.adapter.token_path, json_bytes(fresh_v1))
-            with mock.patch.object(engine.accounts, "save", side_effect=RuntimeError("db busy")):
-                self.act("cancel-login")
-        n_pre6a = len(engine.snapshot()["notices"])
-        q_pre6a = set(vault_dir.glob("quarantine-*"))
-        with mock.patch.object(self.procs, "cli_enrollment_exited", return_value=True):
-            self.assertEqual(workfolders.sweep_antigravity_logins(engine), 1)
-        self.assertFalse(home6a.exists())
-        self.assertEqual(engine.vault.get(kept_id), fresh_v2)
-        self.assertEqual(len(set(vault_dir.glob("quarantine-*")) - q_pre6a), 1)
-        notices6a = engine.snapshot()["notices"][n_pre6a:]
-        self.assertFalse(any("could not be saved automatically" in n["message"].lower() for n in notices6a))
+        #     (i) DIFFERENT refresh token -> posts accurate info notice ("kept a newer saved copy") instead of
+        #         false "could not be saved automatically" warning;
+        #     (ii) SAME refresh token -> stays quiet (zero notices)!
+        for label6a, same_rt in (("diff-refresh", False), ("same-refresh", True)):
+            email6a = f"r14-kept-{label6a}@example.test"
+            shared_rt = "synthetic-agy-shared-rt" if same_rt else None
+            fresh_v1 = antigravity_auth(email6a, now=NOW, refresh_token=shared_rt)
+            fresh_v2 = antigravity_auth(email6a, now=NOW + 600, refresh_token=shared_rt)
+            kept_id = engine.accounts.save("antigravity", fresh_v2, self.agy.identity(fresh_v2), source="login")
+            with mock.patch.object(self.procs, "launch_antigravity_login", side_effect=fake_launch), \
+                 mock.patch.object(self.procs, "cli_enrollment_exited", return_value=False):
+                self.act("add")
+                flow6a = engine.login["_flow"]
+                home6a = flow6a.home
+                atomic_write(flow6a.adapter.token_path, json_bytes(fresh_v1))
+                with mock.patch.object(engine.accounts, "save", side_effect=RuntimeError("db busy")):
+                    self.act("cancel-login")
+            n_pre6a = len(engine.snapshot()["notices"])
+            q_pre6a = set(vault_dir.glob("quarantine-*"))
+            with mock.patch.object(self.procs, "cli_enrollment_exited", return_value=True):
+                self.assertEqual(workfolders.sweep_antigravity_logins(engine), 1, label6a)
+            self.assertFalse(home6a.exists(), label6a)
+            self.assertEqual(engine.vault.get(kept_id), fresh_v2, label6a)
+            self.assertEqual(len(set(vault_dir.glob("quarantine-*")) - q_pre6a), 1, label6a)
+            notices6a = engine.snapshot()["notices"][n_pre6a:]
+            self.assertFalse(any("could not be saved automatically" in n["message"].lower() for n in notices6a), label6a)
+            if same_rt:
+                self.assertEqual(notices6a, [], label6a)
+            else:
+                self.assertTrue(
+                    any("kept a newer saved copy" in n["message"].lower() and n["level"] == "info"
+                        for n in notices6a),
+                    label6a,
+                )
 
-        # 6b. Retry folder for an account the user explicitly REMOVED -> quarantined WITHOUT false
-        #     "could not be saved automatically" warning notice!
+        # 6b. Retry folder for an account the user explicitly REMOVED -> quarantined with accurate removed-account
+        #     warning notice instead of false "could not be saved automatically"!
         rm_doc = antigravity_auth("r14-rm-quiet@example.test", now=NOW)
         rm_id = engine.accounts.save("antigravity", rm_doc, self.agy.identity(rm_doc), source="login")
         with mock.patch.object(self.procs, "launch_antigravity_login", side_effect=fake_launch), \
@@ -6052,10 +6131,14 @@ class EngineSwitchAndRecoveryTest(unittest.TestCase):
         self.assertIsNone(engine.store.find("antigravity", "r14-rm-quiet@example.test"))
         self.assertEqual(len(set(vault_dir.glob("quarantine-*")) - q_pre6b), 1)
         notices6b = engine.snapshot()["notices"][n_pre6b:]
+        self.assertTrue(any("finished for a removed account" in n["message"].lower() for n in notices6b))
         self.assertFalse(any("could not be saved automatically" in n["message"].lower() for n in notices6b))
 
-        # 7. Same-account retry folder for an existing saved account whose file became INCOMPLETE (e.g. missing
-        #    refresh_token) -> MUST be quarantined with notice instead of silently deleted without backup!
+        # 7a. Same-account retry folder for an existing saved account whose file became INCOMPLETE (e.g. missing
+        #     refresh_token) -> MUST be quarantined with notice instead of silently deleted without backup!
+        # 7b. If `remove_work_directory` fails right after quarantine on Tick 1, Tick 2 MUST NOT create a second
+        #     quarantine file or duplicate notice, and cleans up once deletion succeeds (including for a markerless
+        #     folder whose `_terminal_running` must not be fooled by quarantine-hash tracking)!
         inc_full = antigravity_auth("r14-inc-retry@example.test", now=NOW)
         inc_id = engine.accounts.save("antigravity", inc_full, self.agy.identity(inc_full), source="login")
         with mock.patch.object(self.procs, "launch_antigravity_login", side_effect=fake_launch), \
@@ -6071,13 +6154,38 @@ class EngineSwitchAndRecoveryTest(unittest.TestCase):
         atomic_write(home7 / ".gemini" / "antigravity-cli" / TOKEN_FILE, json_bytes(inc_partial))
         n_pre7 = len(engine.snapshot()["notices"])
         q_pre7 = set(vault_dir.glob("quarantine-*"))
+        with mock.patch.object(self.procs, "cli_enrollment_exited", return_value=True), \
+             mock.patch.object(facts_mac, "remove_work_directory", side_effect=OSError("ebusy")):
+            self.assertEqual(workfolders.sweep_antigravity_logins(engine), 0)
+        self.assertTrue(home7.exists())
+        self.assertEqual(len(set(vault_dir.glob("quarantine-*")) - q_pre7), 1)
+        notices7_t1 = engine.snapshot()["notices"][n_pre7:]
+        self.assertEqual(sum("kept in quarantine" in n["message"].lower() for n in notices7_t1), 1)
         with mock.patch.object(self.procs, "cli_enrollment_exited", return_value=True):
             self.assertEqual(workfolders.sweep_antigravity_logins(engine), 1)
         self.assertFalse(home7.exists())
         self.assertEqual(engine.vault.get(inc_id), inc_full)
         self.assertEqual(len(set(vault_dir.glob("quarantine-*")) - q_pre7), 1)
-        notices7 = engine.snapshot()["notices"][n_pre7:]
-        self.assertTrue(any("kept in quarantine" in n["message"].lower() for n in notices7))
+        notices7_t2 = engine.snapshot()["notices"][n_pre7:]
+        self.assertEqual(sum("kept in quarantine" in n["message"].lower() for n in notices7_t2), 1)
+        self.assertNotIn(str(home7), workfolders._QUARANTINED_HASHES)
+
+        # Markerless folder past LAUNCH_GRACE whose removal fails on Tick 1 after quarantining corrupt JSON ->
+        # Tick 2 still deletes it cleanly without looping in `_terminal_running` or creating a second quarantine!
+        ml_q_dir = work / "agy-login-r15-markerless-q"
+        ml_q_tok = ml_q_dir / ".gemini" / "antigravity-cli" / TOKEN_FILE
+        ml_q_tok.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(ml_q_tok, b"{not-json")
+        os.utime(ml_q_dir, (old_ts, old_ts))
+        q_pre7b = set(vault_dir.glob("quarantine-*"))
+        with mock.patch.object(facts_mac, "remove_work_directory", side_effect=OSError("ebusy")):
+            self.assertEqual(workfolders.sweep_antigravity_logins(engine), 0)
+        self.assertTrue(ml_q_dir.exists())
+        self.assertEqual(len(set(vault_dir.glob("quarantine-*")) - q_pre7b), 1)
+        self.assertEqual(workfolders.sweep_antigravity_logins(engine), 1)
+        self.assertFalse(ml_q_dir.exists())
+        self.assertEqual(len(set(vault_dir.glob("quarantine-*")) - q_pre7b), 1)
+        self.assertNotIn(str(ml_q_dir), workfolders._QUARANTINED_HASHES)
 
 
     def test_consent_expiring_right_before_store_write_aborts_without_mutating(self):
