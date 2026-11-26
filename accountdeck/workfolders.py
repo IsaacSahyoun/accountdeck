@@ -34,23 +34,72 @@ WHOLE = {"codex": lambda doc: codex.fingerprint(doc) is not None,
 TERMINAL_MARKER = ".terminal-login.json"
 LAUNCH_GRACE = 30.0
 ENROLL_LOCK = threading.Lock()
+_PENDING_LOCK = threading.Lock()
+_PENDING_MARKERS: dict[str, dict] = {}
 _UNSAFE_TOKEN = object()
 _WARNED_UNSAFE: set[str] = set()
 
 
-def _read_marker(folder: Path) -> dict | None:
+def current_remove_seq(store) -> int:
+    return int(store.setting("antigravity_remove_seq", 0) or 0)
+
+
+def record_removed(store, identity: str) -> int:
+    """Durably records removal of an Antigravity identity in SQLite before vault/row deletion so neither
+    an open Enrollment nor a deferred/post-restart sweep can resurrect it (even if Terminal writes later)."""
+    with store.lock:
+        seq = current_remove_seq(store) + 1
+        removed = dict(store.setting("antigravity_removed", {}) or {})
+        removed[identity] = seq
+        if len(removed) > 200:
+            for old in sorted(removed, key=removed.get)[:-200]:
+                removed.pop(old, None)
+        store.set_settings({"antigravity_remove_seq": seq, "antigravity_removed": removed})
+        return seq
+
+
+def was_removed(store, identity: str | None, since_seq: int = 0) -> bool:
+    if not identity:
+        return False
+    removed = store.setting("antigravity_removed", {}) or {}
+    return int(removed.get(identity) or 0) > int(since_seq or 0)
+
+
+def defer_marker(folder: Path, updates: dict) -> None:
+    key = str(folder)
+    with _PENDING_LOCK:
+        cur = dict(_PENDING_MARKERS.get(key) or {})
+        cur.update({k: v for k, v in updates.items() if v is not None})
+        _PENDING_MARKERS[key] = cur
+
+
+def clear_pending_marker(folder: Path) -> None:
+    with _PENDING_LOCK:
+        _PENDING_MARKERS.pop(str(folder), None)
+
+
+def _read_marker(folder: Path, *, include_pending: bool = True) -> dict | None:
     marker = folder / TERMINAL_MARKER
+    disk = None
     try:
         raw = antigravity.read_regular_bytes(marker, folder, check_parents=True)
     except DeckError:
         return {"_invalid": True}
-    if raw is None:
-        return None
-    try:
-        parsed = json.loads(raw.decode("utf-8"))
-        return parsed if isinstance(parsed, dict) else {"_invalid": True}
-    except (ValueError, UnicodeDecodeError):
-        return {"_invalid": True}
+    if raw is not None:
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+            if not isinstance(parsed, dict):
+                return {"_invalid": True}
+            disk = parsed
+        except (ValueError, UnicodeDecodeError):
+            return {"_invalid": True}
+    if not include_pending:
+        return disk
+    with _PENDING_LOCK:
+        pending = dict(_PENDING_MARKERS.get(str(folder)) or {})
+    if not pending:
+        return disk
+    return {**(disk or {}), **pending}
 
 
 def _terminal_running(engine, folder: Path, marker: dict | None = None) -> bool:
@@ -76,65 +125,68 @@ def _terminal_running(engine, folder: Path, marker: dict | None = None) -> bool:
         return True
 
 
-def _update_marker_locked(folder: Path, updates: dict, *, if_exists: bool = False) -> None:
-    marker = _read_marker(folder)
+def _update_marker_locked(folder: Path, updates: dict, *, if_exists: bool = False) -> bool:
+    marker = _read_marker(folder, include_pending=False)
     if marker is None:
         if if_exists:
-            return
+            return True
         base = {"exited": True}
     elif not isinstance(marker, dict) or marker.get("_invalid"):
-        return
+        return False
     else:
         base = dict(marker)
     merged = {**base, **updates}
     if merged == base and marker is not None:
-        return
+        return True
     try:
         atomic_write(folder / TERMINAL_MARKER, json_bytes(merged))
+        return True
     except OSError:
-        pass
+        return False
 
 
-def _update_marker(folder: Path, updates: dict, *, if_exists: bool = False) -> None:
-    with ENROLL_LOCK:
-        _update_marker_locked(folder, updates, if_exists=if_exists)
-
-
-def _mark_exited(folder: Path) -> None:
-    _update_marker(folder, {"exited": True}, if_exists=True)
-
-
-def mark_removed(data_dir: Path, client: str, identity: str) -> None:
-    """Marks any pending Antigravity login workfolder holding `identity` as cancelled so a deferred
-    or post-restart sweep cannot resurrect an account the user just removed."""
-    if client != "antigravity" or not identity:
-        return
-    work = Path(data_dir) / "work"
-    token_rel = KINDS["agy-login-"][1]
-    with ENROLL_LOCK:
-        try:
-            folders = sorted(entry for entry in work.iterdir() if entry.name.startswith("agy-login-"))
-        except FileNotFoundError:
+def _update_marker(folder: Path, updates: dict, *, if_exists: bool = False, nonblocking: bool = False) -> None:
+    if nonblocking:
+        if not ENROLL_LOCK.acquire(blocking=False):
             return
-        for folder in folders:
-            if folder.is_symlink() or not folder.is_dir():
-                continue
-            try:
-                raw = antigravity.read_regular_bytes(folder / token_rel, folder, check_parents=True)
-            except DeckError:
-                continue
-            if raw is None:
-                continue
-            try:
-                doc = json.loads(raw)
-            except ValueError:
-                continue
-            if isinstance(doc, dict) and antigravity.identity_key(doc) == identity:
-                _update_marker_locked(folder, {"outcome": "cancelled"})
+    else:
+        ENROLL_LOCK.acquire()
+    try:
+        _update_marker_locked(folder, updates, if_exists=if_exists)
+    finally:
+        ENROLL_LOCK.release()
+
+
+def _flush_pending_marker(folder: Path, *, nonblocking: bool = False) -> None:
+    key = str(folder)
+    with _PENDING_LOCK:
+        pending = dict(_PENDING_MARKERS.get(key) or {})
+    if not pending:
+        return
+    if nonblocking:
+        if not ENROLL_LOCK.acquire(blocking=False):
+            return
+    else:
+        ENROLL_LOCK.acquire()
+    try:
+        if not folder.exists():
+            clear_pending_marker(folder)
+        elif _update_marker_locked(folder, pending, if_exists=False):
+            with _PENDING_LOCK:
+                if _PENDING_MARKERS.get(key) == pending:
+                    _PENDING_MARKERS.pop(key, None)
+    finally:
+        ENROLL_LOCK.release()
+
+
+def _mark_exited(folder: Path, *, nonblocking: bool = False) -> None:
+    _update_marker(folder, {"exited": True}, if_exists=True, nonblocking=nonblocking)
 
 
 def _sweep_folder(engine, work: Path, folder: Path, kind, *, nonblocking: bool = False) -> bool:
     is_agy_login = folder.name.startswith("agy-login-")
+    if is_agy_login:
+        _flush_pending_marker(folder, nonblocking=nonblocking)
     marker = _read_marker(folder) if is_agy_login else None
     if folder.is_symlink() or not folder.is_dir() or helper_running(folder) or _terminal_running(engine, folder, marker):
         if not nonblocking:
@@ -146,10 +198,11 @@ def _sweep_folder(engine, work: Path, folder: Path, kind, *, nonblocking: bool =
                             marker=marker, nonblocking=nonblocking)
             if not handled:
                 if is_agy_login:
-                    _mark_exited(folder)
+                    _mark_exited(folder, nonblocking=nonblocking)
                 return False
         facts_mac.remove_work_directory(folder, work)
         _WARNED_UNSAFE.discard(str(folder))
+        clear_pending_marker(folder)
         return True
     except Exception as exc:
         diagnostics.log_exception("work.sweep_failed", exc)
@@ -182,7 +235,9 @@ def sweep_antigravity_logins(engine) -> int:
     """Non-blocking tick-time cleanup for deferred `agy-login-*` folders once their Terminal window exits, so
     plaintext enrollment folders never sit on disk waiting for restart and the tick thread never stalls on a read."""
     work = Path(engine.paths.data_dir) / "work"
-    with ENROLL_LOCK:
+    if not ENROLL_LOCK.acquire(blocking=False):
+        return 0
+    try:
         try:
             folders = sorted(entry for entry in work.iterdir() if entry.name.startswith("agy-login-"))
         except FileNotFoundError:
@@ -202,6 +257,10 @@ def sweep_antigravity_logins(engine) -> int:
                 except OSError:
                     continue
             candidates.append(folder)
+    finally:
+        ENROLL_LOCK.release()
+    for folder in folders:
+        _flush_pending_marker(folder, nonblocking=True)
     kind = KINDS["agy-login-"]
     removed = 0
     for folder in candidates:
@@ -212,7 +271,7 @@ def sweep_antigravity_logins(engine) -> int:
     return removed
 
 
-def _read_login_bytes(client, path: Path, root: Path | None, *, engine=None) -> bytes | None | object:
+def _read_login_bytes(client, path: Path, root: Path | None, *, engine=None, is_login: bool = False) -> bytes | None | object:
     if client == "antigravity" and root is not None:
         try:
             return antigravity.read_regular_bytes(path, root, check_parents=True)
@@ -223,12 +282,15 @@ def _read_login_bytes(client, path: Path, root: Path | None, *, engine=None) -> 
                     _WARNED_UNSAFE.add(key)
                     diagnostics.log("work.unsafe_token_skipped", "warning", provider=client, code=exc.code)
                     if engine is not None:
-                        engine.notice(
+                        msg = (
                             f"Temporary Antigravity sign-in folder ({root}) contains an unexpected file "
                             "and was left alone. Close the Antigravity terminal window and delete that folder "
-                            "when done.",
-                            level="warning",
+                            "when done."
+                            if is_login else
+                            f"Temporary Antigravity usage-check folder ({root}) contains an unexpected or oversized "
+                            "file and was left alone. Review it before removing it."
                         )
+                        engine.notice(msg, level="warning")
                 return _UNSAFE_TOKEN
             raise
     try:
@@ -241,7 +303,7 @@ def _keep(engine, client, path, *, root=None, is_login=False, marker=None, nonbl
     """Stores the login at `path` when it is worth keeping. Returns False if `nonblocking` and the account's
     lock is currently held by a usage read, or if a safety check refused to read the file (caller leaves the
     folder intact). Raises on I/O or vault error."""
-    raw = _read_login_bytes(client, path, root, engine=engine)
+    raw = _read_login_bytes(client, path, root, engine=engine, is_login=is_login)
     if raw is _UNSAFE_TOKEN:
         return False
     if raw is None:
@@ -253,8 +315,6 @@ def _keep(engine, client, path, *, root=None, is_login=False, marker=None, nonbl
     key = client + "-leftover"
     identity = GUARDS[client][0](doc) if isinstance(doc, dict) else None
     row = engine.store.find(client, identity) if identity else None
-    outcome = (marker or {}).get("outcome")
-    saved_identity = (marker or {}).get("saved_identity")
     removed_concurrently = False
     if row is not None and not is_frozen(row):
         if not WHOLE[client](doc):
@@ -265,7 +325,7 @@ def _keep(engine, client, path, *, root=None, is_login=False, marker=None, nonbl
         if not acquired:
             if nonblocking:
                 if is_login and client == "antigravity" and root is not None:
-                    _update_marker(root, {"seen_account": key})
+                    _update_marker(root, {"seen_account": key}, nonblocking=True)
                 return False
             raise DeckError(BUSY_ACCOUNT, "busy")
         try:
@@ -286,14 +346,12 @@ def _keep(engine, client, path, *, root=None, is_login=False, marker=None, nonbl
     if is_login and client == "antigravity" and row is None and isinstance(doc, dict) and WHOLE[client](doc):
         fresh = _read_marker(root) if root is not None else None
         invalid_marker = isinstance(fresh, dict) and bool(fresh.get("_invalid"))
-        seen_account = (marker or {}).get("seen_account")
-        if isinstance(fresh, dict) and not invalid_marker:
-            outcome = fresh.get("outcome") or outcome
-            saved_identity = fresh.get("saved_identity") or saved_identity
-            seen_account = fresh.get("seen_account") or seen_account
-        if outcome == "saved" and saved_identity == identity:
+        eff = {**(marker or {}), **(fresh if isinstance(fresh, dict) and not invalid_marker else {})}
+        if eff.get("outcome") == "saved" and eff.get("saved_identity") == identity:
             return True
-        if not removed_concurrently and not seen_account and not invalid_marker and outcome != "cancelled":
+        removed = was_removed(engine.store, identity, int(eff.get("remove_seq") or 0))
+        if (not removed_concurrently and not removed and not eff.get("seen_account")
+                and not invalid_marker and eff.get("outcome") != "cancelled"):
             saved = engine.accounts.save("antigravity", doc, antigravity.Antigravity.identity(doc),
                                          source="login", owner="v2")
             diagnostics.log("work.login_saved", "warning", provider=client, account=diagnostics.account_ref(saved))
