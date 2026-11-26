@@ -81,7 +81,7 @@ _NETWORK_HINTS = (
 )
 _HTTP_401 = re.compile(r'(?:(?:\b(?:http|status|code|error)\b["\']?\s*[:=]\s*)|(?<![\w./:-]))401(?![\w/-]|\.\w)')
 _HTTP_429 = re.compile(r'(?:(?:\b(?:http|status|code|error)\b["\']?\s*[:=]\s*)|(?<![\w./:-]))429(?![\w/-]|\.\w)')
-_NETWORK_WORDS = re.compile(r"""(?:^|[\s:(\["'])(?:eof|offline)(?:$|[\s.,;!?)\]"'])""")
+_NETWORK_WORDS = re.compile(r"""(?:^|[\s:(\["'])eof(?:$|[\s.,;!?)\]"'])|(?:^|[\s:(])offline(?:$|[\s.,;!?)])""")
 
 
 def cleared_env(*, isolated=False) -> tuple[str, ...]:
@@ -137,11 +137,13 @@ def _jwt_email(token_text) -> str | None:
 def email_of(doc) -> str | None:
     if not isinstance(doc, dict):
         return None
-    email = doc.get("id_token_email")
-    if isinstance(email, str) and email.strip():
-        return email.strip()
+    raw_email = doc.get("id_token_email")
+    top = raw_email.strip() if isinstance(raw_email, str) and raw_email.strip() else None
     token = token_section(doc)
-    return _jwt_email(token.get("id_token")) or _jwt_email(doc.get("id_token"))
+    emails = [e for e in (top, _jwt_email(token.get("id_token")), _jwt_email(doc.get("id_token"))) if e]
+    if not emails or len({e.casefold() for e in emails}) > 1:
+        return None
+    return emails[0]
 
 
 def identity_key(doc) -> str | None:
@@ -385,11 +387,13 @@ class AntigravityCredStore:
                 raise DeckError(TOO_LARGE, "unsupported")
 
     def _write_keychain(self, tx, text: str, before: str | None, file_before: bytes | None,
-                        before_mutate, check_consent, mark_write, preserve_fallback) -> None:
+                        before_mutate, mark_write, preserve_primary, preserve_fallback) -> None:
         if before_mutate is not None:
             before_mutate()
+        if before is not None and preserve_primary is not None:
+            preserve_primary("keychain", before)
         if file_before is not None and preserve_fallback is not None:
-            preserve_fallback(file_before)
+            preserve_fallback(file_before, primary_raw=before)
         tx.doc.setdefault("keychain_changes", []).append({
             "service": KEYCHAIN_SERVICE, "account": KEYCHAIN_ACCOUNT,
             "before": before, "after": digest(text.encode("ascii")),
@@ -404,8 +408,8 @@ class AntigravityCredStore:
             before_mutate()
         if self._get_keychain() != before:
             raise DeckError("The outgoing sign-in changed.", "identity")
-        if check_consent is not None:
-            check_consent()
+        if before_mutate is not None:
+            before_mutate()
         if mark_write is not None:
             mark_write()
         try:
@@ -424,9 +428,11 @@ class AntigravityCredStore:
                 diagnostics.log("antigravity.stale_file_unlink_failed", "warning", detail=str(exc))
 
     def _write_file(self, tx, data: bytes, file_before: bytes | None,
-                    before_mutate, check_consent, mark_write) -> None:
+                    before_mutate, mark_write, preserve_primary) -> None:
         if before_mutate is not None:
             before_mutate()
+        if file_before is not None and preserve_primary is not None:
+            preserve_primary("file", file_before)
         path = tx.check(self.check_token_path())
         tx.doc.setdefault("changes", []).append({
             "path": str(path),
@@ -438,17 +444,17 @@ class AntigravityCredStore:
             before_mutate()
         if (self.use_keychain and self._get_keychain() is not None) or self.read_file_raw() != file_before:
             raise DeckError("The outgoing sign-in changed.", "identity")
-        if check_consent is not None:
-            check_consent()
+        if before_mutate is not None:
+            before_mutate()
         if mark_write is not None:
             mark_write()
         atomic_write(path, data)
 
     def write(self, tx, doc: dict, *, expected_outgoing=_UNSET, before_mutate=None,
-              check_consent=None, mark_write=None, preserve_fallback=None) -> None:
-        """Writes `doc` as the live sign-in through `tx` (supports DryRun). Preserves exact `file_before` before
-        unlinking, re-checks processes, live stability, and consent after `tx.save()`, and calls `mark_write`
-        immediately before the first live mutation."""
+              mark_write=None, preserve_primary=None, preserve_fallback=None) -> None:
+        """Writes `doc` as the live sign-in through `tx` (supports DryRun). Preserves exact outgoing primary and
+        fallback snapshots before `tx.save()`, re-checks processes, live stability, and processes+consent after
+        `tx.save()`, and calls `mark_write` immediately before the first live mutation."""
         data = json_bytes(doc)
         if len(data) > MAX_TOKEN_BYTES:
             raise DeckError("Antigravity's token file is too large to write safely.", "unsupported")
@@ -462,17 +468,17 @@ class AntigravityCredStore:
             file_before = self.read_file_raw()
             if before is None and file_before is not None:
                 self._check_expected("file", file_before, expected_outgoing)
-                self._write_file(tx, data, file_before, before_mutate, check_consent, mark_write)
+                self._write_file(tx, data, file_before, before_mutate, mark_write, preserve_primary)
                 return
             self._check_expected("keychain", before, expected_outgoing)
             text = encode_keyring(doc)
             self._check_keychain_pair(before, text)
-            self._write_keychain(tx, text, before, file_before, before_mutate, check_consent,
-                                 mark_write, preserve_fallback)
+            self._write_keychain(tx, text, before, file_before, before_mutate, mark_write,
+                                 preserve_primary, preserve_fallback)
             return
         file_before = self.read_file_raw()
         self._check_expected("file", file_before, expected_outgoing)
-        self._write_file(tx, data, file_before, before_mutate, check_consent, mark_write)
+        self._write_file(tx, data, file_before, before_mutate, mark_write, preserve_primary)
 
     def clear_keychain(self) -> None:
         if not self.use_keychain:
@@ -621,12 +627,12 @@ class Antigravity:
         return doc
 
     def restore(self, profile, tx, *, expected_outgoing=_UNSET, before_mutate=None,
-                check_consent=None, mark_write=None, preserve_fallback=None) -> None:
+                mark_write=None, preserve_primary=None, preserve_fallback=None) -> None:
         if not is_complete_login(profile):
             raise DeckError("The saved Antigravity sign-in is incomplete.", "identity")
         self.store.write(tx, profile, expected_outgoing=expected_outgoing,
-                         before_mutate=before_mutate, check_consent=check_consent,
-                         mark_write=mark_write, preserve_fallback=preserve_fallback)
+                         before_mutate=before_mutate, mark_write=mark_write,
+                         preserve_primary=preserve_primary, preserve_fallback=preserve_fallback)
 
     def _run_usage(self, home: Path, *, isolated: bool) -> dict:
         if self.procs is None:

@@ -172,6 +172,11 @@ class AccountService:
             raise DeckError("That account no longer exists.", "not_found")
         with self._locked(account_id):
             self.vault.remove(account_id)
+            if account["provider"] == "antigravity":
+                from . import workfolders
+                agy = self.providers.get("antigravity")
+                data_dir = getattr(getattr(agy, "paths", None), "data_dir", None) or self.vault.root.parent
+                workfolders.mark_removed(data_dir, account["provider"], account["identity"])
             self.store.remove(account_id)
         with self._series_lock:
             self._series.pop(account_id, None)

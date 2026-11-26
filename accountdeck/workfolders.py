@@ -76,13 +76,61 @@ def _terminal_running(engine, folder: Path, marker: dict | None = None) -> bool:
         return True
 
 
-def _mark_exited(folder: Path, marker: dict | None) -> None:
-    if not isinstance(marker, dict) or marker.get("_invalid") or marker.get("exited") is True:
+def _update_marker_locked(folder: Path, updates: dict, *, if_exists: bool = False) -> None:
+    marker = _read_marker(folder)
+    if marker is None:
+        if if_exists:
+            return
+        base = {"exited": True}
+    elif not isinstance(marker, dict) or marker.get("_invalid"):
+        return
+    else:
+        base = dict(marker)
+    merged = {**base, **updates}
+    if merged == base and marker is not None:
         return
     try:
-        atomic_write(folder / TERMINAL_MARKER, json_bytes({**marker, "exited": True}))
+        atomic_write(folder / TERMINAL_MARKER, json_bytes(merged))
     except OSError:
         pass
+
+
+def _update_marker(folder: Path, updates: dict, *, if_exists: bool = False) -> None:
+    with ENROLL_LOCK:
+        _update_marker_locked(folder, updates, if_exists=if_exists)
+
+
+def _mark_exited(folder: Path) -> None:
+    _update_marker(folder, {"exited": True}, if_exists=True)
+
+
+def mark_removed(data_dir: Path, client: str, identity: str) -> None:
+    """Marks any pending Antigravity login workfolder holding `identity` as cancelled so a deferred
+    or post-restart sweep cannot resurrect an account the user just removed."""
+    if client != "antigravity" or not identity:
+        return
+    work = Path(data_dir) / "work"
+    token_rel = KINDS["agy-login-"][1]
+    with ENROLL_LOCK:
+        try:
+            folders = sorted(entry for entry in work.iterdir() if entry.name.startswith("agy-login-"))
+        except FileNotFoundError:
+            return
+        for folder in folders:
+            if folder.is_symlink() or not folder.is_dir():
+                continue
+            try:
+                raw = antigravity.read_regular_bytes(folder / token_rel, folder, check_parents=True)
+            except DeckError:
+                continue
+            if raw is None:
+                continue
+            try:
+                doc = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(doc, dict) and antigravity.identity_key(doc) == identity:
+                _update_marker_locked(folder, {"outcome": "cancelled"})
 
 
 def _sweep_folder(engine, work: Path, folder: Path, kind, *, nonblocking: bool = False) -> bool:
@@ -98,7 +146,7 @@ def _sweep_folder(engine, work: Path, folder: Path, kind, *, nonblocking: bool =
                             marker=marker, nonblocking=nonblocking)
             if not handled:
                 if is_agy_login:
-                    _mark_exited(folder, marker)
+                    _mark_exited(folder)
                 return False
         facts_mac.remove_work_directory(folder, work)
         _WARNED_UNSAFE.discard(str(folder))
@@ -169,14 +217,18 @@ def _read_login_bytes(client, path: Path, root: Path | None, *, engine=None) -> 
         try:
             return antigravity.read_regular_bytes(path, root, check_parents=True)
         except DeckError as exc:
-            if exc.code == "safety":
+            if exc.code in ("safety", "unsupported"):
                 key = str(root)
                 if key not in _WARNED_UNSAFE:
                     _WARNED_UNSAFE.add(key)
-                    diagnostics.log("work.unsafe_token_skipped", "warning", provider=client)
+                    diagnostics.log("work.unsafe_token_skipped", "warning", provider=client, code=exc.code)
                     if engine is not None:
-                        engine.notice("A temporary Antigravity sign-in folder contains an unexpected file "
-                                      "and was left alone.", level="warning")
+                        engine.notice(
+                            f"Temporary Antigravity sign-in folder ({root}) contains an unexpected file "
+                            "and was left alone. Close the Antigravity terminal window and delete that folder "
+                            "when done.",
+                            level="warning",
+                        )
                 return _UNSAFE_TOKEN
             raise
     try:
@@ -212,6 +264,8 @@ def _keep(engine, client, path, *, root=None, is_login=False, marker=None, nonbl
         acquired = lock.acquire(blocking=False) if nonblocking else lock.acquire(timeout=engine.accounts.lock_wait)
         if not acquired:
             if nonblocking:
+                if is_login and client == "antigravity" and root is not None:
+                    _update_marker(root, {"seen_account": key})
                 return False
             raise DeckError(BUSY_ACCOUNT, "busy")
         try:
@@ -230,9 +284,16 @@ def _keep(engine, client, path, *, root=None, is_login=False, marker=None, nonbl
         finally:
             lock.release()
     if is_login and client == "antigravity" and row is None and isinstance(doc, dict) and WHOLE[client](doc):
+        fresh = _read_marker(root) if root is not None else None
+        invalid_marker = isinstance(fresh, dict) and bool(fresh.get("_invalid"))
+        seen_account = (marker or {}).get("seen_account")
+        if isinstance(fresh, dict) and not invalid_marker:
+            outcome = fresh.get("outcome") or outcome
+            saved_identity = fresh.get("saved_identity") or saved_identity
+            seen_account = fresh.get("seen_account") or seen_account
         if outcome == "saved" and saved_identity == identity:
             return True
-        if not removed_concurrently and outcome != "cancelled":
+        if not removed_concurrently and not seen_account and not invalid_marker and outcome != "cancelled":
             saved = engine.accounts.save("antigravity", doc, antigravity.Antigravity.identity(doc),
                                          source="login", owner="v2")
             diagnostics.log("work.login_saved", "warning", provider=client, account=diagnostics.account_ref(saved))
