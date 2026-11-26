@@ -728,7 +728,7 @@ class FakeProcessController(ProcessController):
         self.calls.append(("launch_claude_cli", str(config_dir), process))
         return process
 
-    def launch_antigravity_login(self, agy_exe, home, cwd, *, env, remove_env):
+    def launch_antigravity_login(self, agy_exe, home, cwd, *, env, remove_env, run_id=None):
         if not all(is_test_owned_path(p) for p in (agy_exe, home, cwd)):
             raise SafetyViolation("Only synthetic Antigravity enrollment paths are allowed.")
         process = self.spawn_helper([agy_exe, "login"], home=home, cwd=str(home), env=env,

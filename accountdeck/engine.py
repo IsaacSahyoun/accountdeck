@@ -256,6 +256,7 @@ class Engine:
     def sense_active(self, *, fresh=False):
         """Reads which account each provider is signed in to (read-only) and tracks the unsaved one."""
         changed = False
+        fresh_agy = fresh is True or fresh == "antigravity"
         with self._sense_lock:
             now = self.clock()
             for name, adapter in self.providers.items():
@@ -264,7 +265,7 @@ class Engine:
                         identity = self.cli.mirror()
                         known = True
                     else:
-                        found = adapter.active_identity(fresh=True) if (fresh and name == "antigravity") else adapter.active_identity()
+                        found = adapter.active_identity(fresh=True) if (fresh_agy and name == "antigravity") else adapter.active_identity()
                         known, identity = found.status != "unknown", found.identity if found.status == "ok" else None
                 except DeckError as exc:
                     known, identity = name == "claude_cli" and exc.code == "login_needed", None

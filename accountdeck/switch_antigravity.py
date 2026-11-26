@@ -19,8 +19,9 @@ from pathlib import Path
 import secrets
 import tempfile
 import time
+import uuid
 
-from . import diagnostics, readings, recovery
+from . import diagnostics, readings, recovery, workfolders
 from .accounts import ROTATING
 from .core import DeckError, atomic_write, is_frozen, json_bytes
 from .engine import antigravity_consumers
@@ -29,7 +30,7 @@ from .platform import facts_mac
 from .procs import ProcessSet
 from .providers.antigravity import (
     AUTO_UPDATE_OFF, ISOLATED_SSH, TOKEN_FILE, Antigravity, cleared_env, decode_keyring,
-    encode_keyring, freshness, identity_key, is_complete_login, spent_mark, token_section,
+    encode_keyring, freshness, identity_key, is_complete_login, read_regular_bytes, spent_mark, token_section,
 )
 from .rules import plan_current, plan_target
 from .switching import DryRun, QuickOp, assemble, claim, context, note, register, submit
@@ -184,7 +185,8 @@ def _read_file_for_recovery(agy, *, required: bool) -> bytes | None | object:
             except (DeckError, OSError):
                 pass
         if required:
-            raise recovery.StillNeeded(exc, str(exc)) from None
+            state = f"Check Antigravity's token file ({agy.token_path}) and its permissions, then press Recover again."
+            raise recovery.StillNeeded(exc, state) from None
         return _UNREADABLE_FILE
 
 
@@ -197,9 +199,19 @@ def _parse_store_doc(kind: str, raw: str | bytes) -> dict | None:
         return None
 
 
+def _vault_holds_tokens(ctx, account_id: str, doc: dict) -> bool:
+    try:
+        stored = ctx.vault.get(account_id)
+        return is_complete_login(stored) and token_section(stored) == token_section(doc)
+    except DeckError:
+        return False
+
+
 def _preserve_store(ctx, agy, kind: str, raw: str | bytes, *, primary_doc: dict | None = None,
-                    secondary: bool = False, in_recovery: bool = False, tag: str = "antigravity-recover") -> None:
-    """Preserves one store without letting an inactive fallback displace an authoritative Keychain login."""
+                    outgoing: str | None = None, secondary: bool = False, in_recovery: bool = False,
+                    tag: str = "antigravity-recover") -> None:
+    """Preserves one store without letting an inactive fallback displace an authoritative Keychain or outgoing login,
+    and quarantines any distinct complete live credential the vault declines during recovery."""
     raw_bytes = raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
     doc = _parse_store_doc(kind, raw)
 
@@ -223,6 +235,10 @@ def _preserve_store(ctx, agy, kind: str, raw: str | bytes, *, primary_doc: dict 
         primary_ident = identity_key(primary_doc) if is_complete_login(primary_doc) else None
         if primary_ident and ident == primary_ident:
             if token_section(doc) != token_section(primary_doc):
+                quarantine()
+            return
+        if outgoing and ident == outgoing:
+            if existing is None or not _vault_holds_tokens(ctx, existing["id"], doc):
                 quarantine()
             return
         if existing is None:
@@ -252,34 +268,40 @@ def _preserve_store(ctx, agy, kind: str, raw: str | bytes, *, primary_doc: dict 
                           source="recover" if in_recovery else "capture", owner="v2")
     except Exception as exc:
         fail(exc, "The live Antigravity sign-in could not be saved.")
+    if in_recovery and existing is not None and not _vault_holds_tokens(ctx, existing["id"], doc):
+        quarantine()
 
 
-def _save_or_quarantine_live(ctx, agy, *, file_required: bool) -> tuple[str | None, bytes | None | object]:
+def _save_or_quarantine_live(ctx, agy, *, file_required: bool,
+                             outgoing: str | None = None) -> tuple[str | None, bytes | None | object]:
     """Independently reads and preserves BOTH Keychain and fallback file credentials before any write."""
     kc_raw, kc_doc = None, None
     if agy.store.use_keychain:
         try:
             kc_raw = agy.store.read_keychain_raw()
         except DeckError as exc:
-            raise recovery.StillNeeded(exc, str(exc)) from None
+            raise recovery.StillNeeded(exc, "Unlock the macOS login Keychain, then press Recover again.") from None
         if kc_raw is not None:
             kc_doc = _parse_store_doc("keychain", kc_raw)
-            _preserve_store(ctx, agy, "keychain", kc_raw, secondary=False, in_recovery=True)
+            _preserve_store(ctx, agy, "keychain", kc_raw, outgoing=outgoing, secondary=False, in_recovery=True)
     file_raw = _read_file_for_recovery(agy, required=file_required)
     if file_raw not in (None, _UNREADABLE_FILE):
-        _preserve_store(ctx, agy, "file", file_raw, primary_doc=kc_doc,
+        _preserve_store(ctx, agy, "file", file_raw, primary_doc=kc_doc, outgoing=outgoing,
                         secondary=(kc_raw is not None), in_recovery=True)
     return kc_raw, file_raw
 
 
-def _best_outgoing_doc(ctx, tx, agy, before_doc):
-    """Returns (row, freshest_complete_doc) for the outgoing account, rejecting mismatched or spent copies."""
+def _best_outgoing_doc(ctx, tx, agy, before_doc, *, use_kc: bool = False):
+    """Returns (row, freshest_complete_doc, rejected) for the outgoing account, rejecting mismatched or spent copies
+    and preferring a copy that fits `security -i` stdin when Keychain mode is active."""
     recorded_out = tx.doc.get("outgoing")
     outgoing = recorded_out or (identity_key(before_doc) if is_complete_login(before_doc) else None)
+    rejected = False
     if (recorded_out and is_complete_login(before_doc)
             and identity_key(before_doc) != recorded_out):
-        _preserve_store(ctx, agy, "file", json_bytes(before_doc), secondary=True, in_recovery=True)
+        _preserve_store(ctx, agy, "file", json_bytes(before_doc), outgoing=outgoing, secondary=True, in_recovery=True)
         before_doc = None
+        rejected = True
     row = ctx.store.find("antigravity", outgoing) if outgoing else None
     vault_doc = None
     if row is not None and not is_frozen(row):
@@ -290,12 +312,21 @@ def _best_outgoing_doc(ctx, tx, agy, before_doc):
         except DeckError:
             vault_doc = None
     spent = set((row["flags"] if row else {}).get(ROTATING["antigravity"][1], []))
-    before_ok = (before_doc if (is_complete_login(before_doc) and identity_key(before_doc) == outgoing
-                                and spent_mark(before_doc) not in spent) else None)
+    before_ok = None
+    if is_complete_login(before_doc) and identity_key(before_doc) == outgoing:
+        if spent_mark(before_doc) in spent:
+            rejected = True
+        else:
+            before_ok = before_doc
     if vault_doc is not None and before_ok is not None:
+        if use_kc:
+            v_fits = agy.store.fits_keychain(encode_keyring(vault_doc))
+            b_fits = agy.store.fits_keychain(encode_keyring(before_ok))
+            if v_fits != b_fits:
+                return row, (vault_doc if v_fits else before_ok), rejected
         chosen = before_ok if freshness(before_ok) > freshness(vault_doc) else vault_doc
-        return row, chosen
-    return row, vault_doc or before_ok
+        return row, chosen, rejected
+    return row, (vault_doc or before_ok), rejected
 
 
 def _ensure_live_unchanged(ctx, agy, snap_kc: str | None, snap_file, *, file_required: bool) -> None:
@@ -306,7 +337,7 @@ def _ensure_live_unchanged(ctx, agy, snap_kc: str | None, snap_file, *, file_req
     try:
         now_kc = agy.store.read_keychain_raw() if agy.store.use_keychain else None
     except DeckError as exc:
-        raise recovery.StillNeeded(exc, str(exc)) from None
+        raise recovery.StillNeeded(exc, "Unlock the macOS login Keychain, then press Recover again.") from None
     now_file = _read_file_for_recovery(agy, required=file_required)
     if now_kc != snap_kc or now_file != snap_file:
         raise recovery.StillNeeded(DeckError("Antigravity's live sign-in changed during recovery.", "identity"),
@@ -318,7 +349,8 @@ def _verify_file_boundary(agy, snap_file) -> None:
     try:
         now_file = agy.store.read_file_raw()
     except DeckError as exc:
-        raise recovery.StillNeeded(exc, str(exc)) from None
+        state = f"Check Antigravity's token file ({agy.token_path}) and its permissions, then press Recover again."
+        raise recovery.StillNeeded(exc, state) from None
     if now_file != snap_file:
         raise recovery.StillNeeded(DeckError("Antigravity's token file changed during recovery.", "identity"),
                                    "Antigravity's sign-in changed while recovering. Press Recover again.")
@@ -349,15 +381,18 @@ def _reconcile_keychain_fallback(ctx, agy, recorded_file_before: bytes | None, s
 
 def _restore_target(ctx, tx, agy, use_kc, before_raw, before_doc, recorded_file_before, snap_kc, snap_file):
     """Restores the outgoing account cleanly across Keychain and file stores after verifying live stability."""
-    row, restored_doc = _best_outgoing_doc(ctx, tx, agy, before_doc)
+    row, restored_doc, rejected = _best_outgoing_doc(ctx, tx, agy, before_doc, use_kc=use_kc)
+    if restored_doc is None and rejected:
+        raise DeckError("Antigravity's interrupted switch record holds a spent or mismatched sign-in and cannot be "
+                        "restored.", "identity")
     restoring_kc_login = bool(use_kc and (restored_doc is not None or isinstance(before_raw, str)))
-    file_required = not restoring_kc_login
-    _ensure_live_unchanged(ctx, agy, snap_kc, snap_file, file_required=file_required)
+    _ensure_live_unchanged(ctx, agy, snap_kc, snap_file, file_required=not restoring_kc_login)
     try:
         if use_kc:
             if restoring_kc_login:
                 val = encode_keyring(restored_doc) if restored_doc is not None else before_raw
-                agy.store.write_keychain_raw(val, allow_long=not agy.store.fits_keychain(val))
+                if val != snap_kc:
+                    agy.store.write_keychain_raw(val)
                 _reconcile_keychain_fallback(ctx, agy, recorded_file_before, snap_file)
             else:
                 agy.store.clear_keychain()
@@ -400,7 +435,7 @@ def settle_antigravity(ctx, tx) -> str:
     agy = ctx.antigravity
     use_kc, before_raw, before_doc, recorded_file_before = _decode_before(tx)
     file_required = not (use_kc and (before_doc is not None or isinstance(before_raw, str)))
-    snap_kc, snap_file = _save_or_quarantine_live(ctx, agy, file_required=file_required)
+    snap_kc, snap_file = _save_or_quarantine_live(ctx, agy, file_required=file_required, outgoing=tx.doc.get("outgoing"))
     sentence = _restore_target(ctx, tx, agy, use_kc, before_raw, before_doc, recorded_file_before, snap_kc, snap_file)
     tx.close()
     return sentence
@@ -408,6 +443,10 @@ def settle_antigravity(ctx, tx) -> str:
 
 class AntigravitySwitch(FileSwitch):
     client = "Antigravity"
+
+    def __init__(self, ctx, claimed, target):
+        super().__init__(ctx, claimed, target)
+        self._wrote = False
 
     @property
     def adapter(self):
@@ -417,6 +456,9 @@ class AntigravitySwitch(FileSwitch):
         return login_file(self.ctx)
 
     def settle_tx(self, tx):
+        if not self._wrote:
+            tx.close()
+            return recovery.NOTHING_TO_UNDO
         return settle_antigravity(self.ctx, tx)
 
     def live_identity(self):
@@ -426,9 +468,18 @@ class AntigravitySwitch(FileSwitch):
         if time.time() >= self.token.expires:
             raise DeckError("The switch confirmation expired. Review it again.", "stale_plan")
 
+    def _check_before_mutate(self):
+        self._check_consent()
+        if processes(self.ctx)[1].pairs:
+            raise DeckError("Close your Antigravity sessions, then try again.", "busy")
+
+    def _mark_wrote(self):
+        self._wrote = True
+
     def write_profile(self, profile, tx):
+        self._wrote = False
         self.ctx.antigravity.restore(profile, tx, expected_outgoing=self.claimed.entry["identity"],
-                                     before_mutate=self._check_consent)
+                                     before_mutate=self._check_before_mutate, mark_write=self._mark_wrote)
 
     def wait(self, stack):
         ctx = self.ctx
@@ -452,7 +503,8 @@ class AntigravitySwitch(FileSwitch):
             file_raw = ctx.antigravity.store.read_file_raw()
             if file_raw is not None:
                 _preserve_store(ctx, ctx.antigravity, "file", file_raw, primary_doc=live,
-                                secondary=True, in_recovery=False, tag="antigravity-fallback")
+                                outgoing=self.claimed.entry["identity"], secondary=True,
+                                in_recovery=False, tag="antigravity-fallback")
 
     def _restore(self):
         ctx = self.ctx
@@ -564,8 +616,16 @@ class Enrollment:
         self.outcome, self.saved_identity = None, None
         self.work = Path(ctx.paths.data_dir) / "work"
         self.work.mkdir(parents=True, exist_ok=True)
-        self.home = Path(tempfile.mkdtemp(prefix="agy-login-", dir=self.work))
-        os.chmod(self.home, 0o700)
+        run_id = uuid.uuid4().hex
+        pidfile = str(Path(ctx.paths.data_dir) / "terminal" / f"{run_id}.pid")
+        with workfolders.ENROLL_LOCK:
+            self.home = Path(tempfile.mkdtemp(prefix="agy-login-", dir=self.work))
+            os.chmod(self.home, 0o700)
+            if ctx.engine.mode != "demo":
+                # Persist pre-launch marker with pre-allocated pidfile BEFORE releasing ENROLL_LOCK / launching
+                # Terminal so neither the tick sweeper nor a mid-launch crash can drop the live home.
+                atomic_write(self.home / TERMINAL_MARKER,
+                             json_bytes({"state": "launching", "opened": time.time(), "pidfile": pidfile}))
         cfg = self.home / ".gemini" / "antigravity-cli"
         self.adapter = Antigravity(replace(ctx.paths, mode="synthetic", home=self.home, antigravity_config=cfg),
                                    ctx.procs)
@@ -578,10 +638,8 @@ class Enrollment:
         try:
             exe = ctx.antigravity.command()[0]
             env = {"HOME": str(self.home), **AUTO_UPDATE_OFF, **ISOLATED_SSH}
-            # Persist pre-launch marker BEFORE Terminal handoff so a crash in between cannot drop the live home.
-            atomic_write(self.home / TERMINAL_MARKER, json_bytes({"state": "launching", "opened": time.time()}))
             self.process = ctx.procs.launch_antigravity_login(
-                exe, self.home, ctx.paths.home, env=env, remove_env=cleared_env(isolated=True),
+                exe, self.home, ctx.paths.home, env=env, remove_env=cleared_env(isolated=True), run_id=run_id,
             )
             if isinstance(self.process, dict):
                 self._write_marker()
@@ -617,7 +675,7 @@ class Enrollment:
                 if self.adapter.token_path.exists():
                     break
                 time.sleep(0.1)
-        if not self.adapter.token_path.exists():
+        if self.adapter.store.read_file_raw() is None:
             raise DeckError(NOT_SIGNED_IN, "login_needed")
         profile = self.adapter.current()
         info = self.adapter.identity(profile)
@@ -625,16 +683,19 @@ class Enrollment:
         self.outcome, self.saved_identity = "saved", info["identity"]
         self._write_marker()
 
+    def _cleanup_home(self, *, keep: bool = True) -> None:
+        if keep:
+            marker = {"outcome": self.outcome, "saved_identity": self.saved_identity}
+            workfolders._keep(self.ctx.engine, "antigravity", self.adapter.token_path,
+                              root=self.home, is_login=True, marker=marker)
+        facts_mac.remove_work_directory(self.home, self.work)
+
     def close(self, *, cancelled: bool = False) -> bool:
         """Stops a child helper if possible, saves/quarantines any token, and deletes `self.home` ONLY once
         the enrollment process has exited (returns True if cleaned up, False if left for live tick sweep)."""
         if self.closed:
             if self.home.exists() and self.exited():
-                from . import workfolders
-                marker = {"outcome": self.outcome, "saved_identity": self.saved_identity}
-                workfolders._keep(self.ctx.engine, "antigravity", self.adapter.token_path,
-                                  is_login=True, marker=marker)
-                facts_mac.remove_work_directory(self.home, self.work)
+                self._cleanup_home(keep=True)
             return not self.home.exists()
         self.closed = True
         proc = self.process
@@ -651,19 +712,25 @@ class Enrollment:
                     proc.stdout.close()
                 except (OSError, ValueError):
                     pass
-        token = self.adapter.token_path
-        if token.exists() and self.outcome != "saved":
+        handled_now = False
+        if self.outcome != "saved":
             try:
-                profile = self.adapter.current()
-                info = self.adapter.identity(profile)
-                self.ctx.accounts.save("antigravity", profile, info, source="login", owner="v2")
-                self.outcome, self.saved_identity = "saved", info["identity"]
-            except Exception:
-                self.ctx.vault.quarantine("antigravity-login", token.read_bytes())
+                raw = read_regular_bytes(self.adapter.token_path, self.home, check_parents=True)
+            except DeckError:
+                raw = None
+            if raw is not None:
+                handled_now = True
+                try:
+                    profile = self.adapter.current()
+                    info = self.adapter.identity(profile)
+                    self.ctx.accounts.save("antigravity", profile, info, source="login", owner="v2")
+                    self.outcome, self.saved_identity = "saved", info["identity"]
+                except Exception:
+                    self.ctx.vault.quarantine("antigravity-login", raw)
         if cancelled and self.outcome != "saved":
             self.outcome = "cancelled"
         self._write_marker()
         if not self.exited():
             return False
-        facts_mac.remove_work_directory(self.home, self.work)
+        self._cleanup_home(keep=not handled_now)
         return True

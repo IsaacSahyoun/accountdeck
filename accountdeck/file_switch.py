@@ -136,7 +136,7 @@ class FileSwitch(Operation):
         saw last."""
         engine = self.ctx.engine
         seen = waiting.for_sessions(self, self.client, look, replan)
-        engine.sense_active(fresh=True)
+        engine.sense_active(fresh=self.provider)
         if not engine.identity_known[self.provider] or engine.active_identity[self.provider] != self.claimed.entry["identity"]:
             raise DeckError("The outgoing sign-in changed. Review the switch again.", "identity")
         if engine.read_only:

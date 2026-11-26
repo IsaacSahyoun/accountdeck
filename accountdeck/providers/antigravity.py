@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import errno
 import hashlib
 import json
 import os
@@ -78,8 +79,9 @@ _NETWORK_HINTS = (
     "dns", "timed out", "timeout", "deadline exceeded", "unexpected eof", "network offline",
     "no internet", "dial tcp", "could not resolve", "temporary failure",
 )
-_HTTP_401 = re.compile(r'(?:(?:\b(?:http|status|code|error)\b["\']?\s*[:=]\s*)|(?<![\w./:-]))401(?![\w./-])')
-_HTTP_429 = re.compile(r'(?:(?:\b(?:http|status|code|error)\b["\']?\s*[:=]\s*)|(?<![\w./:-]))429(?![\w./-])')
+_HTTP_401 = re.compile(r'(?:(?:\b(?:http|status|code|error)\b["\']?\s*[:=]\s*)|(?<![\w./:-]))401(?![\w/-]|\.\d)')
+_HTTP_429 = re.compile(r'(?:(?:\b(?:http|status|code|error)\b["\']?\s*[:=]\s*)|(?<![\w./:-]))429(?![\w/-]|\.\d)')
+_NETWORK_WORDS = re.compile(r'\b(?:eof|offline)\b')
 
 
 def cleared_env(*, isolated=False) -> tuple[str, ...]:
@@ -206,6 +208,66 @@ def _keychain_error(exc) -> DeckError:
     return DeckError(KEYCHAIN_UNAVAILABLE, "busy" if reason in ("locked", "timeout") else "vault")
 
 
+MAX_TOKEN_BYTES = 1_048_576
+
+
+def read_regular_bytes(path: Path, root: Path, *, check_parents: bool = False) -> bytes | None:
+    """Descriptor-based regular-file read inside `root`: rejects symlinks (O_NOFOLLOW), non-regular files
+    such as FIFOs/sockets/dirs (O_NONBLOCK + fstat S_ISREG), and paths escaping `root`."""
+    try:
+        resolved_root = root.resolve()
+    except OSError:
+        raise DeckError("Antigravity's token file could not be read.", "identity") from None
+    if check_parents:
+        cur = root
+        try:
+            rel = path.parent.relative_to(root)
+        except ValueError:
+            raise DeckError("Antigravity's token file is outside the permitted folder.", "safety") from None
+        for part in rel.parts:
+            cur = cur / part
+            try:
+                if stat.S_ISLNK(os.lstat(cur).st_mode):
+                    raise DeckError("Antigravity's token file is outside the permitted folder.", "safety")
+            except FileNotFoundError:
+                return None
+            except OSError:
+                raise DeckError("Antigravity's token file could not be read.", "identity") from None
+    try:
+        parent_resolved = path.parent.resolve()
+    except OSError:
+        raise DeckError("Antigravity's token file could not be read.", "identity") from None
+    if not parent_resolved.is_relative_to(resolved_root):
+        raise DeckError("Antigravity's token file is outside the permitted folder.", "safety")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENXIO):
+            raise DeckError("Antigravity's token file is outside the permitted folder.", "safety") from None
+        raise DeckError("Antigravity's token file could not be read.", "identity") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise DeckError("Antigravity's token file is not a regular file.", "safety")
+        chunks, total = [], 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_TOKEN_BYTES:
+                raise DeckError("Antigravity's token file is too large.", "unsupported")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except OSError:
+        raise DeckError("Antigravity's token file could not be read.", "identity") from None
+    finally:
+        os.close(fd)
+
+
 class AntigravityCredStore:
     """Reads and writes Antigravity's live credential: macOS Keychain (`gemini`/`antigravity`) with
     `~/.gemini/antigravity-cli/antigravity-oauth-token` fallback; file-only in synthetic homes unless
@@ -221,7 +283,8 @@ class AntigravityCredStore:
         return Path(self.paths.antigravity_config) / TOKEN_FILE
 
     def check_token_path(self) -> Path:
-        """Validates `token_path` is inside `antigravity_config` and not a symlink, without masking EACCES."""
+        """Validates `token_path` is inside `antigravity_config` and a regular file (or absent), without
+        masking EACCES."""
         root = Path(self.paths.antigravity_config).resolve()
         path = self.token_path
         try:
@@ -232,7 +295,7 @@ class AntigravityCredStore:
             return path
         except OSError:
             raise DeckError("Antigravity's token file could not be read.", "identity") from None
-        if stat.S_ISLNK(st.st_mode) or not path.resolve().is_relative_to(root):
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or not path.resolve().is_relative_to(root):
             raise DeckError("Antigravity's token file is outside the permitted folder.", "safety")
         return path
 
@@ -254,13 +317,7 @@ class AntigravityCredStore:
         return self._get_keychain()
 
     def read_file_raw(self) -> bytes | None:
-        path = self.check_token_path()
-        try:
-            return path.read_bytes()
-        except FileNotFoundError:
-            return None
-        except OSError:
-            raise DeckError("Antigravity's token file could not be read.", "identity") from None
+        return read_regular_bytes(self.token_path, Path(self.paths.antigravity_config))
 
     def uses_keychain_for_write(self) -> bool:
         if not self.use_keychain:
@@ -328,7 +385,9 @@ class AntigravityCredStore:
                 raise DeckError(TOO_LARGE, "unsupported")
 
     def _write_keychain(self, tx, text: str, before: str | None, file_before: bytes | None,
-                        before_mutate) -> None:
+                        before_mutate, mark_write) -> None:
+        if before_mutate is not None:
+            before_mutate()
         tx.doc.setdefault("keychain_changes", []).append({
             "service": KEYCHAIN_SERVICE, "account": KEYCHAIN_ACCOUNT,
             "before": before, "after": digest(text.encode("ascii")),
@@ -341,6 +400,10 @@ class AntigravityCredStore:
         tx.save()
         if before_mutate is not None:
             before_mutate()
+        if self._get_keychain() != before:
+            raise DeckError("The outgoing sign-in changed.", "identity")
+        if mark_write is not None:
+            mark_write()
         try:
             keychain.set(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, text, keychain=self.keychain, replace=True,
                          stdin_only=True)
@@ -356,10 +419,28 @@ class AntigravityCredStore:
             except (DeckError, OSError) as exc:
                 diagnostics.log("antigravity.stale_file_unlink_failed", "warning", detail=str(exc))
 
-    def write(self, tx, doc: dict, *, expected_outgoing=_UNSET, before_mutate=None) -> None:
-        """Writes `doc` as the live sign-in through `tx` (supports DryRun). In Keychain mode, records any
-        fallback file's before-bytes in the same transaction before writing Keychain, then removes the stale file
-        only if its bytes still match what was backed up."""
+    def _write_file(self, tx, data: bytes, file_before: bytes | None, before_mutate, mark_write) -> None:
+        if before_mutate is not None:
+            before_mutate()
+        path = tx.check(self.check_token_path())
+        tx.doc.setdefault("changes", []).append({
+            "path": str(path),
+            "before": None if file_before is None else base64.b64encode(file_before).decode("ascii"),
+            "after": digest(data),
+        })
+        tx.save()
+        if before_mutate is not None:
+            before_mutate()
+        if self.read_file_raw() != file_before:
+            raise DeckError("The outgoing sign-in changed.", "identity")
+        if mark_write is not None:
+            mark_write()
+        atomic_write(path, data)
+
+    def write(self, tx, doc: dict, *, expected_outgoing=_UNSET, before_mutate=None, mark_write=None) -> None:
+        """Writes `doc` as the live sign-in through `tx` (supports DryRun). Records the exact validated
+        before-bytes before mutating, re-checks consent and live stability after `tx.save()`, and calls
+        `mark_write` immediately before the first live mutation."""
         data = json_bytes(doc)
         if not hasattr(tx, "doc"):
             tx.write(self.token_path, data)
@@ -371,20 +452,16 @@ class AntigravityCredStore:
             file_before = self.read_file_raw()
             if before is None and file_before is not None:
                 self._check_expected("file", file_before, expected_outgoing)
-                if before_mutate is not None:
-                    before_mutate()
-                tx.write(self.token_path, data)
+                self._write_file(tx, data, file_before, before_mutate, mark_write)
                 return
             self._check_expected("keychain", before, expected_outgoing)
             text = encode_keyring(doc)
             self._check_keychain_pair(before, text)
-            self._write_keychain(tx, text, before, file_before, before_mutate)
+            self._write_keychain(tx, text, before, file_before, before_mutate, mark_write)
             return
         file_before = self.read_file_raw()
         self._check_expected("file", file_before, expected_outgoing)
-        if before_mutate is not None:
-            before_mutate()
-        tx.write(self.token_path, data)
+        self._write_file(tx, data, file_before, before_mutate, mark_write)
 
     def clear_keychain(self) -> None:
         if not self.use_keychain:
@@ -394,14 +471,15 @@ class AntigravityCredStore:
         except keychain.KeychainError as exc:
             raise _keychain_error(exc) from None
 
-    def write_keychain_raw(self, text: str, *, allow_long: bool = False) -> None:
+    def write_keychain_raw(self, text: str) -> None:
+        """Writes `text` to Keychain strictly via `security -i` stdin (never `-X` argv)."""
         if not self.use_keychain:
             return
-        if not allow_long and not self.fits_keychain(text):
+        if not self.fits_keychain(text):
             raise DeckError(TOO_LARGE, "unsupported")
         try:
             keychain.set(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, text, keychain=self.keychain, replace=True,
-                         stdin_only=not allow_long)
+                         stdin_only=True)
         except keychain.KeychainError as exc:
             raise _keychain_error(exc) from None
 
@@ -414,7 +492,7 @@ def classify_failure(rc: int | None, text: str) -> ProviderError:
         return ProviderError("refresh_rejected", message=REJECTED_MESSAGE, detail="auth", meta={"class": "4xx"})
     if any(hint in low for hint in _RATE_HINTS) or _HTTP_429.search(low):
         return ProviderError("rate_limited", retry_after=900, detail="rate_limited", meta={"class": "429"})
-    if any(hint in low for hint in _NETWORK_HINTS):
+    if any(hint in low for hint in _NETWORK_HINTS) or _NETWORK_WORDS.search(low):
         return ProviderError("network", detail="network", meta={"class": "network"})
     return ProviderError("codex", message=UNAVAILABLE_MESSAGE, detail=f"exit_{rc}", meta={"class": "other"})
 
@@ -531,10 +609,11 @@ class Antigravity:
             raise DeckError(INCOMPLETE_MESSAGE, "login_needed")
         return doc
 
-    def restore(self, profile, tx, *, expected_outgoing=_UNSET, before_mutate=None) -> None:
+    def restore(self, profile, tx, *, expected_outgoing=_UNSET, before_mutate=None, mark_write=None) -> None:
         if not is_complete_login(profile):
             raise DeckError("The saved Antigravity sign-in is incomplete.", "identity")
-        self.store.write(tx, profile, expected_outgoing=expected_outgoing, before_mutate=before_mutate)
+        self.store.write(tx, profile, expected_outgoing=expected_outgoing,
+                         before_mutate=before_mutate, mark_write=mark_write)
 
     def _run_usage(self, home: Path, *, isolated: bool) -> dict:
         if self.procs is None:

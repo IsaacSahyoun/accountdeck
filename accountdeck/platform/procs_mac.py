@@ -261,7 +261,7 @@ class MacProcessController(ProcessController):
         return True
 
     # ---- launch ----
-    def open_terminal_command(self, argv, *, cwd, env=None, unset=(), require=()) -> dict:
+    def open_terminal_command(self, argv, *, cwd, env=None, unset=(), require=(), run_id=None) -> dict:
         """Runs `argv` in a new Terminal.app window (enrollment uses it through launch_claude_cli) and
         returns its record {"pid", "ctime", "pidfile", "opened"}; the pid and start time are filled in by
         `cli_enrollment_exited` once the window has started it.
@@ -274,9 +274,9 @@ class MacProcessController(ProcessController):
         argv = [os.fspath(arg) for arg in argv]
         if not argv or not os.path.isabs(argv[0]) or not os.path.isfile(argv[0]):
             raise DeckError("There is nothing to start.", "invalid")
-        return self._terminal(argv, cwd=cwd, env=env, unset=unset, require=require)
+        return self._terminal(argv, cwd=cwd, env=env, unset=unset, require=require, run_id=run_id)
 
-    def _terminal(self, argv, *, cwd, env=None, unset=(), require=()) -> dict:
+    def _terminal(self, argv, *, cwd, env=None, unset=(), require=(), run_id=None) -> dict:
         folder = Path(cwd)
         if not folder.is_dir():
             raise DeckError("That folder no longer exists.", "not_found")
@@ -290,7 +290,7 @@ class MacProcessController(ProcessController):
         runs = Path(self.paths.data_dir) / "terminal"
         runs.mkdir(mode=0o700, parents=True, exist_ok=True)
         runs.chmod(0o700)
-        run = uuid.uuid4().hex
+        run = run_id if (isinstance(run_id, str) and re.fullmatch(r"[0-9a-f]{32}", run_id)) else uuid.uuid4().hex
         script, pidfile = runs / f"{run}.command", runs / f"{run}.pid"
         # The pid file is created with noclobber (O_EXCL): whoever creates it first owns the run. The window
         # writes its pid there before anything else runs; AccountDeck writes CLAIMED there when it gives up on
@@ -408,12 +408,13 @@ class MacProcessController(ProcessController):
         return self.open_terminal_command([claude_exe], cwd=cwd, env={"CLAUDE_CONFIG_DIR": str(config_dir)},
                                           unset=CLI_AUTH_VARIABLES, require=(config_dir,))
 
-    def launch_antigravity_login(self, agy_exe, home, cwd, *, env, remove_env):
+    def launch_antigravity_login(self, agy_exe, home, cwd, *, env, remove_env, run_id=None):
         """Opens Antigravity CLI in a new Terminal.app window isolated to `home` (SSH_TTY forces file
         storage inside `home`, leaving the user's Keychain and active login untouched)."""
         for path in (agy_exe, home, cwd):
             self._require_test_path("launch_antigravity_login", path)
-        return self.open_terminal_command([agy_exe], cwd=cwd, env=env, unset=remove_env, require=(home,))
+        return self.open_terminal_command([agy_exe], cwd=cwd, env=env, unset=remove_env,
+                                          require=(home,), run_id=run_id)
 
     def find_claude_cli(self):
         """Claude Code on PATH, else `~/.local/bin/claude` (the native installer's place, which a

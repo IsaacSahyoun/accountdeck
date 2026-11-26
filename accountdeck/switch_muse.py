@@ -148,6 +148,9 @@ class MuseSwitch(FileSwitch):
         # A usage read that started before the pause may still be rewriting the live auth.json.
         self.set_phase("saving", "Waiting for a Muse usage check to finish…", cancellable=False)
         hold_reads(ctx, stack)
+        if time.time() >= self.token.expires:
+            raise DeckError("The switch confirmation expired. Review it again.", "stale_plan")
+        self.checkpoint()
 
     def save(self):
         ctx = self.ctx

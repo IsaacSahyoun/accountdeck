@@ -7,11 +7,12 @@ here: CLIAccounts picks up its unfinished sign-in and renewals at start (restore
 """
 import json
 from pathlib import Path
+import threading
 import time
 
 from . import diagnostics
 from .accounts import GUARDS
-from .core import is_frozen
+from .core import DeckError, is_frozen
 from .platform import facts_mac
 from .procs import helper_running
 from .providers import antigravity, codex, muse
@@ -32,16 +33,17 @@ WHOLE = {"codex": lambda doc: codex.fingerprint(doc) is not None,
 
 TERMINAL_MARKER = ".terminal-login.json"
 LAUNCH_GRACE = 30.0
+ENROLL_LOCK = threading.Lock()
 
 
 def _read_marker(folder: Path) -> dict | None:
     marker = folder / TERMINAL_MARKER
     try:
-        raw = marker.read_bytes()
-    except FileNotFoundError:
-        return None
-    except OSError:
+        raw = antigravity.read_regular_bytes(marker, folder, check_parents=True)
+    except DeckError:
         return {"_invalid": True}
+    if raw is None:
+        return None
     try:
         parsed = json.loads(raw.decode("utf-8"))
         return parsed if isinstance(parsed, dict) else {"_invalid": True}
@@ -56,6 +58,11 @@ def _terminal_running(engine, folder: Path, marker: dict | None = None) -> bool:
         return False
     if marker.get("_invalid"):
         return True
+    if marker.get("pidfile"):
+        try:
+            return not engine.procs.cli_enrollment_exited(marker)
+        except Exception:
+            return True
     if marker.get("state") == "launching":
         opened = marker.get("opened")
         return isinstance(opened, (int, float)) and 0 <= time.time() - opened < LAUNCH_GRACE
@@ -65,14 +72,19 @@ def _terminal_running(engine, folder: Path, marker: dict | None = None) -> bool:
         return True
 
 
-def _sweep_folder(engine, work: Path, folder: Path, kind) -> bool:
-    marker = _read_marker(folder) if folder.name.startswith("agy-login-") else None
+def _sweep_folder(engine, work: Path, folder: Path, kind, *, nonblocking: bool = False) -> bool:
+    is_agy_login = folder.name.startswith("agy-login-")
+    marker = _read_marker(folder) if is_agy_login else None
     if folder.is_symlink() or not folder.is_dir() or helper_running(folder) or _terminal_running(engine, folder, marker):
-        diagnostics.log("work.left", "warning")
+        if not nonblocking:
+            diagnostics.log("work.left", "warning")
         return False
     try:
         if kind is not None:
-            _keep(engine, kind[0], folder / kind[1], is_login=folder.name.startswith("agy-login-"), marker=marker)
+            handled = _keep(engine, kind[0], folder / kind[1], root=folder, is_login=is_agy_login,
+                            marker=marker, nonblocking=nonblocking)
+            if not handled:
+                return False
         facts_mac.remove_work_directory(folder, work)
         return True
     except Exception as exc:
@@ -103,40 +115,60 @@ def sweep(engine) -> int:
 
 
 def sweep_antigravity_logins(engine) -> int:
-    """Tick-time cleanup for deferred `agy-login-*` folders once their Terminal window exits, so plaintext
-    enrollment folders never sit on disk waiting for the next app restart."""
+    """Non-blocking tick-time cleanup for deferred `agy-login-*` folders once their Terminal window exits, so
+    plaintext enrollment folders never sit on disk waiting for restart and the tick thread never stalls on a read."""
     work = Path(engine.paths.data_dir) / "work"
-    try:
-        folders = sorted(entry for entry in work.iterdir() if entry.name.startswith("agy-login-"))
-    except FileNotFoundError:
-        return 0
-    active_flow = (engine.login or {}).get("_flow") if (engine.login or {}).get("provider") == "antigravity" else None
-    active_home = getattr(active_flow, "home", None)
+    with ENROLL_LOCK:
+        try:
+            folders = sorted(entry for entry in work.iterdir() if entry.name.startswith("agy-login-"))
+        except FileNotFoundError:
+            return 0
+        active_flow = (engine.login or {}).get("_flow") if (engine.login or {}).get("provider") == "antigravity" else None
+        active_home = getattr(active_flow, "home", None)
+        candidates = []
+        now = time.time()
+        for folder in folders:
+            if active_home is not None and folder == active_home:
+                continue
+            marker = _read_marker(folder)
+            if marker is None:
+                try:
+                    if 0 <= now - folder.stat().st_mtime < LAUNCH_GRACE:
+                        continue
+                except OSError:
+                    continue
+            candidates.append(folder)
     kind = KINDS["agy-login-"]
     removed = 0
-    for folder in folders:
-        if active_home is not None and folder == active_home:
-            continue
-        marker = _read_marker(folder)
-        if folder.is_symlink() or not folder.is_dir() or helper_running(folder) or _terminal_running(engine, folder, marker):
-            continue
-        try:
-            _keep(engine, kind[0], folder / kind[1], is_login=True, marker=marker)
-            facts_mac.remove_work_directory(folder, work)
+    for folder in candidates:
+        if _sweep_folder(engine, work, folder, kind, nonblocking=True):
             removed += 1
-        except Exception as exc:
-            diagnostics.log_exception("work.sweep_failed", exc)
     if removed:
         diagnostics.log("work.swept", "info", count=removed)
     return removed
 
 
-def _keep(engine, client, path, *, is_login=False, marker=None):
-    """Stores the login at `path` when it is worth keeping. Raises when it could not be stored."""
+def _read_login_bytes(client, path: Path, root: Path | None) -> bytes | None:
+    if client == "antigravity" and root is not None:
+        try:
+            return antigravity.read_regular_bytes(path, root, check_parents=True)
+        except DeckError as exc:
+            if exc.code == "safety":
+                diagnostics.log("work.unsafe_token_skipped", "warning", provider=client)
+                return None
+            raise
     try:
-        raw = path.read_bytes()
+        return path.read_bytes()
     except FileNotFoundError:
-        return
+        return None
+
+
+def _keep(engine, client, path, *, root=None, is_login=False, marker=None, nonblocking=False) -> bool:
+    """Stores the login at `path` when it is worth keeping. Returns False if `nonblocking` and the account's
+    lock is currently held by a usage read (caller leaves the folder for the next tick). Raises on I/O or vault error."""
+    raw = _read_login_bytes(client, path, root)
+    if raw is None:
+        return True
     try:
         doc = json.loads(raw)
     except ValueError:
@@ -148,22 +180,34 @@ def _keep(engine, client, path, *, is_login=False, marker=None):
     saved_identity = (marker or {}).get("saved_identity")
     if row is not None and not is_frozen(row):
         if not WHOLE[client](doc):
-            return
+            return True
         key = row["id"]
-        with engine.accounts._locked(key):
-            if _offer(engine, client, key, doc) == "accepted":
-                diagnostics.log("work.login_saved", "warning", provider=client, account=diagnostics.account_ref(key))
-                return
+        if nonblocking:
+            lock = engine.accounts.lock_for(key)
+            if not lock.acquire(blocking=False):
+                return False
+            try:
+                if _offer(engine, client, key, doc) == "accepted":
+                    diagnostics.log("work.login_saved", "warning", provider=client, account=diagnostics.account_ref(key))
+                    return True
+            finally:
+                lock.release()
+        else:
+            with engine.accounts._locked(key):
+                if _offer(engine, client, key, doc) == "accepted":
+                    diagnostics.log("work.login_saved", "warning", provider=client, account=diagnostics.account_ref(key))
+                    return True
     elif is_login and client == "antigravity" and row is None and isinstance(doc, dict) and WHOLE[client](doc):
         if outcome == "saved" and saved_identity == identity:
-            return
+            return True
         if outcome != "cancelled":
             saved = engine.accounts.save("antigravity", doc, antigravity.Antigravity.identity(doc),
                                          source="login", owner="v2")
             diagnostics.log("work.login_saved", "warning", provider=client, account=diagnostics.account_ref(saved))
-            return
+            return True
     engine.vault.quarantine(key, raw)
     diagnostics.log("work.kept_for_review", "warning", provider=client)
+    return True
 
 
 def _offer(engine, client, key, doc):
