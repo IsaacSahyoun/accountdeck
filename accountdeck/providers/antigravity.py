@@ -81,7 +81,7 @@ _NETWORK_HINTS = (
 )
 _HTTP_401 = re.compile(r'(?:(?:\b(?:http|status|code|error)\b["\']?\s*[:=]\s*)|(?<![\w./:-]))401(?![\w/-]|\.\w)')
 _HTTP_429 = re.compile(r'(?:(?:\b(?:http|status|code|error)\b["\']?\s*[:=]\s*)|(?<![\w./:-]))429(?![\w/-]|\.\w)')
-_NETWORK_WORDS = re.compile(r'(?:^|[\s:(])(?:eof|offline)(?:$|[\s.,;!?)\]])')
+_NETWORK_WORDS = re.compile(r"""(?:^|[\s:(\["'])(?:eof|offline)(?:$|[\s.,;!?)\]"'])""")
 
 
 def cleared_env(*, isolated=False) -> tuple[str, ...]:
@@ -385,9 +385,11 @@ class AntigravityCredStore:
                 raise DeckError(TOO_LARGE, "unsupported")
 
     def _write_keychain(self, tx, text: str, before: str | None, file_before: bytes | None,
-                        before_mutate, mark_write) -> None:
+                        before_mutate, check_consent, mark_write, preserve_fallback) -> None:
         if before_mutate is not None:
             before_mutate()
+        if file_before is not None and preserve_fallback is not None:
+            preserve_fallback(file_before)
         tx.doc.setdefault("keychain_changes", []).append({
             "service": KEYCHAIN_SERVICE, "account": KEYCHAIN_ACCOUNT,
             "before": before, "after": digest(text.encode("ascii")),
@@ -398,10 +400,12 @@ class AntigravityCredStore:
                 "path": str(path), "before": base64.b64encode(file_before).decode("ascii"), "after": None,
             })
         tx.save()
-        if self._get_keychain() != before:
-            raise DeckError("The outgoing sign-in changed.", "identity")
         if before_mutate is not None:
             before_mutate()
+        if self._get_keychain() != before:
+            raise DeckError("The outgoing sign-in changed.", "identity")
+        if check_consent is not None:
+            check_consent()
         if mark_write is not None:
             mark_write()
         try:
@@ -419,7 +423,8 @@ class AntigravityCredStore:
             except (DeckError, OSError) as exc:
                 diagnostics.log("antigravity.stale_file_unlink_failed", "warning", detail=str(exc))
 
-    def _write_file(self, tx, data: bytes, file_before: bytes | None, before_mutate, mark_write) -> None:
+    def _write_file(self, tx, data: bytes, file_before: bytes | None,
+                    before_mutate, check_consent, mark_write) -> None:
         if before_mutate is not None:
             before_mutate()
         path = tx.check(self.check_token_path())
@@ -429,18 +434,21 @@ class AntigravityCredStore:
             "after": digest(data),
         })
         tx.save()
-        if (self.use_keychain and self._get_keychain() is not None) or self.read_file_raw() != file_before:
-            raise DeckError("The outgoing sign-in changed.", "identity")
         if before_mutate is not None:
             before_mutate()
+        if (self.use_keychain and self._get_keychain() is not None) or self.read_file_raw() != file_before:
+            raise DeckError("The outgoing sign-in changed.", "identity")
+        if check_consent is not None:
+            check_consent()
         if mark_write is not None:
             mark_write()
         atomic_write(path, data)
 
-    def write(self, tx, doc: dict, *, expected_outgoing=_UNSET, before_mutate=None, mark_write=None) -> None:
-        """Writes `doc` as the live sign-in through `tx` (supports DryRun). Records the exact validated
-        before-bytes before mutating, re-checks live stability and consent/processes after `tx.save()`, and calls
-        `mark_write` immediately before the first live mutation."""
+    def write(self, tx, doc: dict, *, expected_outgoing=_UNSET, before_mutate=None,
+              check_consent=None, mark_write=None, preserve_fallback=None) -> None:
+        """Writes `doc` as the live sign-in through `tx` (supports DryRun). Preserves exact `file_before` before
+        unlinking, re-checks processes, live stability, and consent after `tx.save()`, and calls `mark_write`
+        immediately before the first live mutation."""
         data = json_bytes(doc)
         if len(data) > MAX_TOKEN_BYTES:
             raise DeckError("Antigravity's token file is too large to write safely.", "unsupported")
@@ -454,16 +462,17 @@ class AntigravityCredStore:
             file_before = self.read_file_raw()
             if before is None and file_before is not None:
                 self._check_expected("file", file_before, expected_outgoing)
-                self._write_file(tx, data, file_before, before_mutate, mark_write)
+                self._write_file(tx, data, file_before, before_mutate, check_consent, mark_write)
                 return
             self._check_expected("keychain", before, expected_outgoing)
             text = encode_keyring(doc)
             self._check_keychain_pair(before, text)
-            self._write_keychain(tx, text, before, file_before, before_mutate, mark_write)
+            self._write_keychain(tx, text, before, file_before, before_mutate, check_consent,
+                                 mark_write, preserve_fallback)
             return
         file_before = self.read_file_raw()
         self._check_expected("file", file_before, expected_outgoing)
-        self._write_file(tx, data, file_before, before_mutate, mark_write)
+        self._write_file(tx, data, file_before, before_mutate, check_consent, mark_write)
 
     def clear_keychain(self) -> None:
         if not self.use_keychain:
@@ -611,11 +620,13 @@ class Antigravity:
             raise DeckError(INCOMPLETE_MESSAGE, "login_needed")
         return doc
 
-    def restore(self, profile, tx, *, expected_outgoing=_UNSET, before_mutate=None, mark_write=None) -> None:
+    def restore(self, profile, tx, *, expected_outgoing=_UNSET, before_mutate=None,
+                check_consent=None, mark_write=None, preserve_fallback=None) -> None:
         if not is_complete_login(profile):
             raise DeckError("The saved Antigravity sign-in is incomplete.", "identity")
         self.store.write(tx, profile, expected_outgoing=expected_outgoing,
-                         before_mutate=before_mutate, mark_write=mark_write)
+                         before_mutate=before_mutate, check_consent=check_consent,
+                         mark_write=mark_write, preserve_fallback=preserve_fallback)
 
     def _run_usage(self, home: Path, *, isolated: bool) -> dict:
         if self.procs is None:

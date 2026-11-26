@@ -35,6 +35,7 @@ TERMINAL_MARKER = ".terminal-login.json"
 LAUNCH_GRACE = 30.0
 ENROLL_LOCK = threading.Lock()
 _UNSAFE_TOKEN = object()
+_WARNED_UNSAFE: set[str] = set()
 
 
 def _read_marker(folder: Path) -> dict | None:
@@ -100,6 +101,7 @@ def _sweep_folder(engine, work: Path, folder: Path, kind, *, nonblocking: bool =
                     _mark_exited(folder, marker)
                 return False
         facts_mac.remove_work_directory(folder, work)
+        _WARNED_UNSAFE.discard(str(folder))
         return True
     except Exception as exc:
         diagnostics.log_exception("work.sweep_failed", exc)
@@ -162,13 +164,19 @@ def sweep_antigravity_logins(engine) -> int:
     return removed
 
 
-def _read_login_bytes(client, path: Path, root: Path | None) -> bytes | None | object:
+def _read_login_bytes(client, path: Path, root: Path | None, *, engine=None) -> bytes | None | object:
     if client == "antigravity" and root is not None:
         try:
             return antigravity.read_regular_bytes(path, root, check_parents=True)
         except DeckError as exc:
             if exc.code == "safety":
-                diagnostics.log("work.unsafe_token_skipped", "warning", provider=client)
+                key = str(root)
+                if key not in _WARNED_UNSAFE:
+                    _WARNED_UNSAFE.add(key)
+                    diagnostics.log("work.unsafe_token_skipped", "warning", provider=client)
+                    if engine is not None:
+                        engine.notice("A temporary Antigravity sign-in folder contains an unexpected file "
+                                      "and was left alone.", level="warning")
                 return _UNSAFE_TOKEN
             raise
     try:
@@ -181,7 +189,7 @@ def _keep(engine, client, path, *, root=None, is_login=False, marker=None, nonbl
     """Stores the login at `path` when it is worth keeping. Returns False if `nonblocking` and the account's
     lock is currently held by a usage read, or if a safety check refused to read the file (caller leaves the
     folder intact). Raises on I/O or vault error."""
-    raw = _read_login_bytes(client, path, root)
+    raw = _read_login_bytes(client, path, root, engine=engine)
     if raw is _UNSAFE_TOKEN:
         return False
     if raw is None:
@@ -195,6 +203,7 @@ def _keep(engine, client, path, *, root=None, is_login=False, marker=None, nonbl
     row = engine.store.find(client, identity) if identity else None
     outcome = (marker or {}).get("outcome")
     saved_identity = (marker or {}).get("saved_identity")
+    removed_concurrently = False
     if row is not None and not is_frozen(row):
         if not WHOLE[client](doc):
             return True
@@ -215,13 +224,15 @@ def _keep(engine, client, path, *, root=None, is_login=False, marker=None, nonbl
                 engine.vault.quarantine(key, raw)
                 diagnostics.log("work.kept_for_review", "warning", provider=client)
                 return True
-            key = client + "-leftover" if row is None else key
+            if row is None:
+                removed_concurrently = True
+                key = client + "-leftover"
         finally:
             lock.release()
     if is_login and client == "antigravity" and row is None and isinstance(doc, dict) and WHOLE[client](doc):
         if outcome == "saved" and saved_identity == identity:
             return True
-        if outcome != "cancelled":
+        if not removed_concurrently and outcome != "cancelled":
             saved = engine.accounts.save("antigravity", doc, antigravity.Antigravity.identity(doc),
                                          source="login", owner="v2")
             diagnostics.log("work.login_saved", "warning", provider=client, account=diagnostics.account_ref(saved))
