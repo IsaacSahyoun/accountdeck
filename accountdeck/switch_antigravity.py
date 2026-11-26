@@ -840,7 +840,9 @@ class AntigravitySwitch(FileSwitch):
 
     def verify(self, profile):
         ctx = self.ctx
-        self._check_no_sessions()
+        if processes(ctx)[1].pairs:
+            raise DeckError(
+                "Antigravity started while its sign-in was being changed. Close it, then press Recover.", "busy")
         target_id = self.target["identity"]
         if ctx.antigravity.active_identity(fresh=True).identity != target_id:
             raise DeckError("Antigravity did not keep the selected sign-in.", "identity")
@@ -1097,22 +1099,22 @@ class Enrollment:
         if not is_complete_login(profile):
             return not self._try_quarantine(raw, mark=True)
         info = self.adapter.identity(profile)
-        disk = workfolders._read_marker(self.home, store=self.ctx.store)
-        was_rm = workfolders.was_removed(self.ctx.store, info["identity"], self._remove_seq)
-        skip_save = was_rm or (isinstance(disk, dict) and disk.get("outcome") == "cancelled")
-        if skip_save:
-            kept = self._try_quarantine(raw, mark=True)
-            if was_rm:
-                msg = (
-                    "The Antigravity sign-in finished for a removed account and was quarantined "
-                    "instead of re-added."
-                    if kept else
-                    "The Antigravity sign-in finished for a removed account and was not re-added, "
-                    "but could not be quarantined yet; leaving its temporary folder in place."
-                )
-                self.ctx.engine.notice(msg, "warning")
-            return not kept
         try:
+            disk = workfolders._read_marker(self.home, store=self.ctx.store)
+            was_rm = workfolders.was_removed(self.ctx.store, info["identity"], self._remove_seq)
+            skip_save = was_rm or (isinstance(disk, dict) and disk.get("outcome") == "cancelled")
+            if skip_save:
+                kept = self._try_quarantine(raw, mark=True)
+                if was_rm:
+                    msg = (
+                        "The Antigravity sign-in finished for a removed account and was quarantined "
+                        "instead of re-added."
+                        if kept else
+                        "The Antigravity sign-in finished for a removed account and was not re-added, "
+                        "but could not be quarantined yet; leaving its temporary folder in place."
+                    )
+                    self.ctx.engine.notice(msg, "warning")
+                return not kept
             self.ctx.accounts.save("antigravity", profile, info, source="login", owner="v2")
             self.outcome, self.saved_identity = "saved", info["identity"]
             return False

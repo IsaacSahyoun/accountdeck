@@ -2701,6 +2701,7 @@ class KeychainStoreTest(unittest.TestCase):
         # 3. agy process starting during Recover atomic_write F_FULLFSYNC -> _before_recover_replace catches
         #    the running agy session and aborts BEFORE os.replace in BOTH file-mode and signed-out paths!
         orig_fcntl = core_mod.fcntl.fcntl
+        orig_aw_p = switch_antigravity.atomic_write
         for label, use_kc, tx_doc, setup in (
             ("file-mode", False,
              {"outgoing": "main@example.test",
@@ -2722,18 +2723,29 @@ class KeychainStoreTest(unittest.TestCase):
             tx_p.doc.update(provider="antigravity", purpose="switch", **tx_doc)
             tx_p.save()
             spawned = []
+            aw_state = {"inside": False, "calls": 0}
+
+            def wrapped_aw(*args, **kwargs):
+                aw_state["inside"] = True
+                aw_state["calls"] += 1
+                try:
+                    return orig_aw_p(*args, **kwargs)
+                finally:
+                    aw_state["inside"] = False
 
             def start_agy_at_fsync(fd, op, *args):
                 res = orig_fcntl(fd, op, *args)
-                if op == fcntl.F_FULLFSYNC and not spawned:
+                if aw_state["inside"] and op == fcntl.F_FULLFSYNC and not spawned:
                     spawned.append(engine.procs.add_antigravity("agy_session"))
                 return res
 
             with mock.patch.object(agy.store, "use_keychain", new=use_kc), \
+                 mock.patch.object(switch_antigravity, "atomic_write", side_effect=wrapped_aw), \
                  mock.patch.object(core_mod.fcntl, "fcntl", side_effect=start_agy_at_fsync):
                 rep_p = run_recover()
             if spawned:
                 engine.procs.exit_process(spawned[0].pid)
+            self.assertEqual(aw_state["calls"], 1, label)
             self.assertTrue(bool(spawned), label)
             self.assertEqual(rep_p["outcome"], "failed", label)
             self.assertEqual(identity_key(read_json(agy.token_path)), "side@example.test", label)
@@ -3159,49 +3171,58 @@ class KeychainStoreTest(unittest.TestCase):
                 self.assertTrue(any(n["level"] == "info" and "differs from the interrupted switch" in n["message"].lower()
                                     for n in notices2), label)
 
-        # 3. _before_recover_replace: file changes DURING the final _check_no_agy_running scan ->
-        #    post-ps _verify_file_boundary catches it and aborts BEFORE unlink!
-        agy.store.write_keychain_raw(encode_keyring(main))
-        atomic_write(agy.token_path, json_bytes(side))
-        tx3 = FileTransaction(engine.vault, engine.roots())
-        tx3.doc.update(provider="antigravity", purpose="switch", outgoing="main@example.test",
-                       keychain_changes=[{"service": KEYCHAIN_SERVICE, "account": KEYCHAIN_ACCOUNT,
-                                          "before": encode_keyring(main), "after": "x"}])
-        tx3.save()
+        # 3. _before_recover_replace: file OR Keychain changes DURING Pass-2 _check_no_agy_running ->
+        #    Pass-2 live compare catches it BEFORE os.replace/unlink!
         orig_check_no_agy = switch_antigravity._check_no_agy_running
         orig_brr = switch_antigravity._before_recover_replace
-        state3 = {"in_brr": False, "brr_checks": 0, "mutated": False}
+        for label3, mutate_kind in (("file-in-pass2-ps", "file"), ("kc-in-pass2-ps", "kc")):
+            agy.store.write_keychain_raw(encode_keyring(main))
+            atomic_write(agy.token_path, json_bytes(side))
+            tx3 = FileTransaction(engine.vault, engine.roots())
+            tx3.doc.update(provider="antigravity", purpose="switch", outgoing="main@example.test",
+                           keychain_changes=[{"service": KEYCHAIN_SERVICE, "account": KEYCHAIN_ACCOUNT,
+                                              "before": encode_keyring(main), "after": "x"}])
+            tx3.save()
+            state3 = {"in_brr": False, "brr_checks": 0, "mutated": False}
 
-        def wrapped_brr(*args, **kwargs):
-            state3["in_brr"] = True
-            state3["brr_checks"] = 0
-            try:
-                return orig_brr(*args, **kwargs)
-            finally:
-                state3["in_brr"] = False
+            def wrapped_brr(*args, **kwargs):
+                state3["in_brr"] = True
+                state3["brr_checks"] = 0
+                try:
+                    return orig_brr(*args, **kwargs)
+                finally:
+                    state3["in_brr"] = False
 
-        def mutate_file_during_ps(ctx):
-            orig_check_no_agy(ctx)
-            if state3["in_brr"]:
-                state3["brr_checks"] += 1
-                if state3["brr_checks"] == 2 and not state3["mutated"]:
-                    state3["mutated"] = True
-                    atomic_write(agy.token_path, json_bytes(other))
+            def mutate_during_brr_ps(ctx):
+                orig_check_no_agy(ctx)
+                if state3["in_brr"]:
+                    state3["brr_checks"] += 1
+                    if state3["brr_checks"] == 2 and not state3["mutated"]:
+                        state3["mutated"] = True
+                        if mutate_kind == "file":
+                            atomic_write(agy.token_path, json_bytes(other))
+                        else:
+                            self.fk.items[(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)] = encode_keyring(other)
 
-        with mock.patch.object(switch_antigravity, "_before_recover_replace", side_effect=wrapped_brr), \
-             mock.patch.object(switch_antigravity, "_check_no_agy_running", side_effect=mutate_file_during_ps):
-            rep3 = run_recover()
-        self.assertTrue(state3["mutated"])
-        self.assertEqual(rep3["outcome"], "failed")
-        self.assertEqual(agy.token_path.read_bytes(), json_bytes(other))
-        tx3.close()
-        engine.recovery = []
+            with mock.patch.object(switch_antigravity, "_before_recover_replace", side_effect=wrapped_brr), \
+                 mock.patch.object(switch_antigravity, "_check_no_agy_running", side_effect=mutate_during_brr_ps):
+                rep3 = run_recover()
+            self.assertTrue(state3["mutated"], label3)
+            self.assertEqual(rep3["outcome"], "failed", label3)
+            if mutate_kind == "file":
+                self.assertEqual(agy.token_path.read_bytes(), json_bytes(other), label3)
+            else:
+                self.assertEqual(agy.token_path.read_bytes(), json_bytes(side), label3)
+                self.assertEqual(identity_key(agy.store.read()), "other@example.test", label3)
+            tx3.close()
+            engine.recovery = []
 
-        # 4a. _abort_late_fallback: Keychain changes DURING rollback_guard (call #1) -> final _get_keychain() == text
-        #     catches it and does NOT delete the newer Keychain login!
+        # 4a. _abort_late_fallback: Keychain changes DURING rollback_guard in Pass 1 (call #1) OR Pass 2 (call #2) ->
+        #     each pass's _get_keychain() == text catches it and does NOT delete the newer Keychain login!
         # 4b. _abort_late_fallback: agy starts DURING keychain.delete -> post-delete rollback_guard skips
         #     unmark_write so the record stays open for Recover!
-        for label, mode in (("kc-changed-in-guard", "kc_change"), ("agy-during-delete", "agy_delete")):
+        for label, mode in (("kc-changed-in-guard-p1", "kc_p1"), ("kc-changed-in-guard-p2", "kc_p2"),
+                            ("agy-during-delete", "agy_delete")):
             agy.store.clear_keychain()
             agy.token_path.unlink(missing_ok=True)
             engine.sense_active(fresh="antigravity")
@@ -3222,9 +3243,10 @@ class KeychainStoreTest(unittest.TestCase):
 
             def procs_hook4(ctx):
                 res = orig_procs4(ctx)
-                if mode == "kc_change" and state4["late_written"]:
+                if mode in ("kc_p1", "kc_p2") and state4["late_written"]:
                     state4["guard_calls"] += 1
-                    if state4["guard_calls"] == 1:
+                    target_call = 1 if mode == "kc_p1" else 2
+                    if state4["guard_calls"] == target_call:
                         state4["triggered"] = True
                         self.fk.items[(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)] = encode_keyring(other)
                 return res
@@ -3249,7 +3271,7 @@ class KeychainStoreTest(unittest.TestCase):
             self.assertTrue(state4["triggered"], label)
             self.assertEqual(engine.snapshot()["report"]["outcome"], "failed", label)
             self.assertEqual(settle_spy4.call_count, 1, label)
-            if mode == "kc_change":
+            if mode in ("kc_p1", "kc_p2"):
                 self.assertEqual(del_spy4.call_count, 0, label)
                 self.assertEqual(identity_key(agy.store.read()), "other@example.test", label)
                 self.assertEqual(recover_transactions(engine.vault), [], label)
@@ -3264,12 +3286,16 @@ class KeychainStoreTest(unittest.TestCase):
         # 5a. Ordinary Keychain switch (symmetric P -> K -> P -> K -> M -> P):
         #     (i) agy starts DURING Pass-1 _get_keychain() -> caught by Pass-2 before_mutate() BEFORE keychain.set!
         #     (ii) Keychain changes to `other` DURING Pass-2 before_mutate() -> caught by Pass-2 _get_keychain()
-        #          BEFORE keychain.set (no silent overwrite of `other`)!
-        #     (iii) agy starts DURING Pass-2 _get_keychain() -> caught by verify's _check_no_sessions(), refusing commit!
+        #          BEFORE keychain.set!
+        #     (iii) Keychain changes to `other` on the first `ps` AFTER Pass-2 _get_keychain() -> proves there is NO
+        #           pre-write `ps` after Pass-2 _get_keychain() (keychain.set already ran, so `other` stays live
+        #           instead of being overwritten by keychain.set, and verify fails instead of committing)!
+        #     (iv) agy starts DURING Pass-2 _get_keychain() -> caught by verify's post-write check, telling user
+        #          to close Antigravity and press Recover!
         from accountdeck.providers import antigravity as agy_mod
         orig_tx_save = FileTransaction.save
         for label, mode in (("agy-in-pass1-kc", "pass1_agy"), ("kc-changed-in-pass2-ps", "pass2_kc"),
-                            ("agy-in-pass2-kc", "pass2_agy")):
+                            ("kc-changed-after-pass2-kc", "post_pass2_kc"), ("agy-in-pass2-kc", "pass2_agy")):
             agy.store.write_keychain_raw(encode_keyring(main))
             agy.token_path.unlink(missing_ok=True)
             engine.sense_active(fresh="antigravity")
@@ -3296,13 +3322,18 @@ class KeychainStoreTest(unittest.TestCase):
                         spawned5a.append(engine.procs.add_antigravity("agy_session"))
                 return res
 
+            post_p2_doc = antigravity_auth("post-pass2-kc@example.test", now=NOW + 900)
+
             def procs_hook5a(ctx):
                 res = orig_procs5a(ctx)
-                if mode == "pass2_kc" and state5a["saved"]:
+                if state5a["saved"]:
                     state5a["ps"] += 1
-                    if state5a["ps"] == 2 and not state5a["fired"]:
+                    if mode == "pass2_kc" and state5a["ps"] == 2 and not state5a["fired"]:
                         state5a["fired"] = True
                         self.fk.items[(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)] = encode_keyring(other)
+                    elif mode == "post_pass2_kc" and state5a["reads"] >= 2 and not state5a["fired"]:
+                        state5a["fired"] = True
+                        self.fk.items[(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)] = encode_keyring(post_p2_doc)
                 return res
 
             with mock.patch.object(FileTransaction, "save", track_tx_save), \
@@ -3315,7 +3346,8 @@ class KeychainStoreTest(unittest.TestCase):
             if spawned5a:
                 engine.procs.exit_process(spawned5a[0].pid)
             self.assertTrue(state5a["fired"], label)
-            self.assertEqual(engine.snapshot()["report"]["outcome"], "failed", label)
+            rep5a = engine.snapshot()["report"]
+            self.assertEqual(rep5a["outcome"], "failed", label)
             if mode == "pass1_agy":
                 self.assertEqual(set_spy5a.call_count, 0, label)
                 self.assertEqual(identity_key(agy.store.read()), "main@example.test", label)
@@ -3324,8 +3356,18 @@ class KeychainStoreTest(unittest.TestCase):
                 self.assertEqual(set_spy5a.call_count, 0, label)
                 self.assertEqual(identity_key(agy.store.read()), "other@example.test", label)
                 self.assertEqual(recover_transactions(engine.vault), [], label)
+            elif mode == "post_pass2_kc":
+                # Verify caught `post_p2_doc`, after_failure saved it to the vault and restored `main`!
+                row_p2 = engine.store.find("antigravity", "post-pass2-kc@example.test")
+                self.assertIsNotNone(row_p2, label)
+                self.assertEqual(engine.vault.get(row_p2["id"]), post_p2_doc, label)
+                self.assertEqual(set_spy5a.call_count, 2, label)
+                self.assertEqual(identity_key(agy.store.read()), "main@example.test", label)
+                self.assertEqual(recover_transactions(engine.vault), [], label)
             else:
                 self.assertEqual(set_spy5a.call_count, 1, label)
+                self.assertIn("press recover", (rep5a.get("summary") or "").lower(), label)
+                self.assertNotIn("try again", (rep5a.get("summary") or "").lower(), label)
                 self.assertEqual(len(recover_transactions(engine.vault)), 1, label)
                 self.assertEqual(run_recover()["outcome"], "success", label)
                 self.assertEqual(recover_transactions(engine.vault), [], label)
@@ -3592,6 +3634,90 @@ class KeychainStoreTest(unittest.TestCase):
             self.assertEqual(wkr_spy6e.call_count, 0, label)
             self.assertEqual(identity_key(agy.store.read()), "other@example.test", label)
             tx6e.close()
+            engine.recovery = []
+
+        # 6f. Closing _check_no_agy_running checks in Recover (unrecorded-fallback signed-out branch,
+        #     signed-out closing branch, and file-mode closing branch): if agy starts during the final
+        #     live check right before returning, Recover MUST fail and keep the record open!
+        orig_kc_unchanged = switch_antigravity._check_kc_unchanged
+        orig_vfb = switch_antigravity._verify_file_boundary
+        orig_aw6f = switch_antigravity.atomic_write
+        for label6f, mode6f in (("signed-out-unrecorded-fallback", "so_unrec"),
+                                ("signed-out-closing", "so_close"),
+                                ("file-mode-closing", "file_close")):
+            spawned6f = []
+            state6f = {"armed": False, "vfb_calls": 0}
+            if mode6f == "so_unrec":
+                use_kc6f = True
+                agy.store.clear_keychain()
+                atomic_write(agy.token_path, json_bytes(side))
+                tx_doc6f = {
+                    "outgoing": None,
+                    "keychain_changes": [{"service": KEYCHAIN_SERVICE, "account": KEYCHAIN_ACCOUNT,
+                                          "before": None, "after": digest(encode_keyring(side).encode("utf-8"))}],
+                    "changes": [],
+                }
+            elif mode6f == "so_close":
+                use_kc6f = True
+                agy.store.write_keychain_raw(encode_keyring(side))
+                agy.token_path.unlink(missing_ok=True)
+                tx_doc6f = {
+                    "outgoing": None,
+                    "keychain_changes": [{"service": KEYCHAIN_SERVICE, "account": KEYCHAIN_ACCOUNT,
+                                          "before": None, "after": digest(encode_keyring(side).encode("utf-8"))}],
+                    "changes": [],
+                }
+            else:
+                use_kc6f = False
+                agy.store.clear_keychain()
+                atomic_write(agy.token_path, json_bytes(side))
+                tx_doc6f = {
+                    "outgoing": "main@example.test",
+                    "changes": [{"path": str(agy.token_path),
+                                 "before": base64.b64encode(json_bytes(main)).decode("ascii"), "after": "x"}],
+                }
+            tx6f = FileTransaction(engine.vault, engine.roots())
+            tx6f.doc.update(provider="antigravity", purpose="switch", **tx_doc6f)
+            tx6f.save()
+
+            def clear_hook6f():
+                res = orig_clear6c()
+                if mode6f == "so_close":
+                    state6f["armed"] = True
+                return res
+
+            def aw_hook6f(*args, **kwargs):
+                res = orig_aw6f(*args, **kwargs)
+                if mode6f == "file_close":
+                    state6f["armed"] = True
+                return res
+
+            def vfb_hook6f(*args, **kwargs):
+                res = orig_vfb(*args, **kwargs)
+                if mode6f == "so_unrec":
+                    state6f["vfb_calls"] += 1
+                    if state6f["vfb_calls"] == 1 and not spawned6f:
+                        spawned6f.append(engine.procs.add_antigravity("agy_session"))
+                return res
+
+            def kc_hook6f(*args, **kwargs):
+                res = orig_kc_unchanged(*args, **kwargs)
+                if mode6f in ("so_close", "file_close") and state6f["armed"] and not spawned6f:
+                    spawned6f.append(engine.procs.add_antigravity("agy_session"))
+                return res
+
+            with mock.patch.object(agy.store, "use_keychain", new=use_kc6f), \
+                 mock.patch.object(agy.store, "clear_keychain", side_effect=clear_hook6f), \
+                 mock.patch.object(switch_antigravity, "atomic_write", side_effect=aw_hook6f), \
+                 mock.patch.object(switch_antigravity, "_verify_file_boundary", side_effect=vfb_hook6f), \
+                 mock.patch.object(switch_antigravity, "_check_kc_unchanged", side_effect=kc_hook6f):
+                rep6f = run_recover()
+            if spawned6f:
+                engine.procs.exit_process(spawned6f[0].pid)
+            self.assertTrue(bool(spawned6f), label6f)
+            self.assertEqual(rep6f["outcome"], "failed", label6f)
+            self.assertEqual(len(recover_transactions(engine.vault)), 1, label6f)
+            tx6f.close()
             engine.recovery = []
 
 
@@ -5519,11 +5645,14 @@ class EngineSwitchAndRecoveryTest(unittest.TestCase):
         self.assertEqual(set(vault_dir.glob("quarantine-*")) - q_pre1, set())
 
         # 2. Single-read cancel-save snapshot: file replaced from A -> B after first read ->
-        #    accounts.save receives A (not B) and _retry_identity_hash matches A!
+        #    accounts.save receives full profile A, vault.quarantine receives bytes of A (not B),
+        #    and _retry_identity_hash matches A!
         snap_a = antigravity_auth("snap-a@example.test", now=NOW)
         snap_b = antigravity_auth("snap-b@example.test", now=NOW + 60)
         seen_profiles = []
+        quarantined_payloads = []
         orig_read_reg = switch_antigravity.read_regular_bytes
+        orig_quar2 = engine.vault.quarantine
 
         def swap_after_read(path, root, **kwargs):
             data = orig_read_reg(path, root, **kwargs)
@@ -5532,8 +5661,12 @@ class EngineSwitchAndRecoveryTest(unittest.TestCase):
             return data
 
         def fail_save_recording(provider, profile, info, **kwargs):
-            seen_profiles.append(info["identity"])
+            seen_profiles.append(dict(profile))
             raise RuntimeError("transient save error")
+
+        def track_quar2(key, data):
+            quarantined_payloads.append(bytes(data))
+            return orig_quar2(key, data)
 
         with mock.patch.object(self.procs, "launch_antigravity_login", side_effect=fake_launch), \
              mock.patch.object(self.procs, "cli_enrollment_exited", return_value=False):
@@ -5542,15 +5675,18 @@ class EngineSwitchAndRecoveryTest(unittest.TestCase):
             home2 = flow2.home
             atomic_write(flow2.adapter.token_path, json_bytes(snap_a))
             with mock.patch.object(switch_antigravity, "read_regular_bytes", side_effect=swap_after_read), \
-                 mock.patch.object(engine.accounts, "save", side_effect=fail_save_recording):
+                 mock.patch.object(engine.accounts, "save", side_effect=fail_save_recording), \
+                 mock.patch.object(engine.vault, "quarantine", side_effect=track_quar2):
                 self.act("cancel-login")
-        self.assertEqual(seen_profiles, ["snap-a@example.test"])
+        self.assertEqual(seen_profiles, [snap_a])
+        self.assertEqual(quarantined_payloads, [json_bytes(snap_a)])
         self.assertEqual(flow2._retry_identity_hash, workfolders._id_hash("snap-a@example.test"))
         with mock.patch.object(self.procs, "cli_enrollment_exited", return_value=True):
             self.assertEqual(workfolders.sweep_antigravity_logins(engine), 1)
         self.assertIsNone(engine.store.find("antigravity", "snap-b@example.test"))
 
-        # 3. Sweep missing-row removal race: account is removed BETWEEN first was_removed and store.find ->
+        # 3. Sweep missing-row removal race (real two-thread removal during blocking startup sweep):
+        #    account is removed on another thread BETWEEN first was_removed and store.find ->
         #    missing-row re-check catches it and quarantines instead of resurrecting!
         race_doc = antigravity_auth("race-missing@example.test", now=NOW)
         race_id = engine.accounts.save("antigravity", race_doc, self.agy.identity(race_doc), source="login")
@@ -5568,20 +5704,24 @@ class EngineSwitchAndRecoveryTest(unittest.TestCase):
         def remove_before_find(provider, ident):
             if provider == "antigravity" and ident == "race-missing@example.test" and not removed_mid_find[0]:
                 removed_mid_find[0] = True
-                engine.accounts.remove(race_id)
+                t_rm = threading.Thread(target=lambda: engine.accounts.remove(race_id), daemon=True)
+                t_rm.start()
+                t_rm.join(5.0)
+                self.assertFalse(t_rm.is_alive())
             return orig_find3(provider, ident)
 
         q_pre3 = set(vault_dir.glob("quarantine-*"))
         with mock.patch.object(self.procs, "cli_enrollment_exited", return_value=True), \
              mock.patch.object(engine.store, "find", side_effect=remove_before_find):
-            self.assertEqual(workfolders.sweep_antigravity_logins(engine), 1)
+            self.assertEqual(workfolders.sweep(engine), 1)
         self.assertTrue(removed_mid_find[0])
         self.assertFalse(home3.exists())
         self.assertIsNone(engine.store.find("antigravity", "race-missing@example.test"))
         self.assertEqual(len(set(vault_dir.glob("quarantine-*")) - q_pre3), 1)
 
-        # 4. Sweep existing-row inner was_removed re-check under account lock: account removed AND re-added
-        #    right AFTER outer was_removed (inside store.find) -> inner check blocks overwrite of re-added row!
+        # 4. Sweep existing-row inner was_removed re-check under account lock (real two-thread remove+readd
+        #    during blocking startup sweep): another thread removes AND re-adds right AFTER outer was_removed
+        #    (inside store.find) -> inner check blocks overwrite of re-added row!
         inner_v1 = antigravity_auth("race-inner@example.test", now=NOW + 600)
         inner_v2 = antigravity_auth("race-inner@example.test", now=NOW)
         inner_old = engine.accounts.save("antigravity", inner_v1, self.agy.identity(inner_v1), source="login")
@@ -5599,15 +5739,22 @@ class EngineSwitchAndRecoveryTest(unittest.TestCase):
         def remove_and_readd_at_find(provider, ident):
             if provider == "antigravity" and ident == "race-inner@example.test" and not inner_fired[0]:
                 inner_fired[0] = True
-                engine.accounts.remove(inner_old)
-                inner_new[0] = engine.accounts.save("antigravity", inner_v2,
-                                                    self.agy.identity(inner_v2), source="login")
+
+                def worker_readd():
+                    engine.accounts.remove(inner_old)
+                    inner_new[0] = engine.accounts.save("antigravity", inner_v2,
+                                                        self.agy.identity(inner_v2), source="login")
+
+                t_re = threading.Thread(target=worker_readd, daemon=True)
+                t_re.start()
+                t_re.join(5.0)
+                self.assertFalse(t_re.is_alive())
             return orig_find3(provider, ident)
 
         q_pre4 = set(vault_dir.glob("quarantine-*"))
         with mock.patch.object(self.procs, "cli_enrollment_exited", return_value=True), \
              mock.patch.object(engine.store, "find", side_effect=remove_and_readd_at_find):
-            self.assertEqual(workfolders.sweep_antigravity_logins(engine), 1)
+            self.assertEqual(workfolders.sweep(engine), 1)
         self.assertIsNotNone(inner_new[0])
         self.assertNotEqual(inner_new[0], inner_old)
         self.assertFalse(home4.exists())
@@ -5664,6 +5811,273 @@ class EngineSwitchAndRecoveryTest(unittest.TestCase):
             with mock.patch.object(self.procs, "cli_enrollment_exited", return_value=True):
                 self.assertEqual(workfolders.sweep_antigravity_logins(engine), 1, label)
             self.assertFalse(home6.exists(), label)
+
+    def test_r14_marker_read_error_nonblocking_lock_and_quarantine_notices(self):
+        from accountdeck import workfolders
+        from accountdeck.platform import facts_mac
+
+        engine = self.make()
+        engine.tick()
+        work = Path(self.paths.data_dir) / "work"
+        work.mkdir(parents=True, exist_ok=True)
+        vault_dir = Path(self.paths.data_dir) / "vault"
+
+        def fake_launch(home, *args, **kwargs):
+            return {"term": "terminal", "started": time.time(), "pids": []}
+
+        # 1. Transient SQLite read error on `antigravity_pending_markers` MUST defer tick sweep (return 0)
+        #    instead of fabricating `{}` and adopting a different account from a SQLite-only cancelled folder!
+        sql_dir = work / "agy-login-r14-sqlite-err"
+        sql_tok = sql_dir / ".gemini" / "antigravity-cli" / TOKEN_FILE
+        sql_tok.parent.mkdir(parents=True, exist_ok=True)
+        diff_doc = antigravity_auth("r14-diff@example.test", now=NOW)
+        atomic_write(sql_tok, json_bytes(diff_doc))
+        atomic_write(sql_dir / workfolders.TERMINAL_MARKER, json_bytes({"term": "terminal", "exited": True}))
+        engine.store.set_settings({
+            "antigravity_pending_markers": {sql_dir.name: {"outcome": "cancelled", "exited": True}},
+        })
+        orig_setting = engine.store.setting
+
+        def fail_pending_read(key, default=None):
+            if key == "antigravity_pending_markers":
+                raise RuntimeError("sqlite busy")
+            return orig_setting(key, default)
+
+        with mock.patch.object(engine.store, "setting", side_effect=fail_pending_read), \
+             mock.patch.object(self.procs, "cli_enrollment_exited", return_value=True):
+            self.assertEqual(workfolders.sweep_antigravity_logins(engine), 0)
+        self.assertTrue(sql_dir.exists())
+        self.assertIsNone(engine.store.find("antigravity", "r14-diff@example.test"))
+        q_pre1 = set(vault_dir.glob("quarantine-*"))
+        with mock.patch.object(self.procs, "cli_enrollment_exited", return_value=True):
+            self.assertEqual(workfolders.sweep_antigravity_logins(engine), 1)
+        self.assertFalse(sql_dir.exists())
+        self.assertIsNone(engine.store.find("antigravity", "r14-diff@example.test"))
+        self.assertEqual(len(set(vault_dir.glob("quarantine-*")) - q_pre1), 1)
+
+        # 2. `was_removed` raising during cancel-login MUST NOT wedge Cancel or leave engine.login stuck:
+        #    clears engine.login, keeps folder, posts retry warning, and next sweep saves cleanly!
+        wrm_doc = antigravity_auth("r14-was-removed-err@example.test", now=NOW)
+        n_pre2 = len(engine.snapshot()["notices"])
+        with mock.patch.object(self.procs, "launch_antigravity_login", side_effect=fake_launch), \
+             mock.patch.object(self.procs, "cli_enrollment_exited", return_value=False):
+            self.act("add")
+            flow2 = engine.login["_flow"]
+            home2 = flow2.home
+            atomic_write(flow2.adapter.token_path, json_bytes(wrm_doc))
+            with mock.patch.object(workfolders, "was_removed", side_effect=RuntimeError("sqlite locked")):
+                self.act("cancel-login")
+        self.assertIsNone(engine.login)
+        self.assertTrue(home2.exists())
+        notices2 = engine.snapshot()["notices"][n_pre2:]
+        self.assertTrue(any("could not be saved yet" in n["message"].lower() for n in notices2))
+        with mock.patch.object(self.procs, "cli_enrollment_exited", return_value=True):
+            self.assertEqual(workfolders.sweep_antigravity_logins(engine), 1)
+        self.assertFalse(home2.exists())
+        self.assertIsNotNone(engine.store.find("antigravity", "r14-was-removed-err@example.test"))
+
+        # 3. Legacy `retry_hash` marker (pre-R13 upgrade, no `retry_identity_hash`) -> sweep still saves cleanly!
+        leg_dir = work / "agy-login-r14-legacy-retry"
+        leg_tok = leg_dir / ".gemini" / "antigravity-cli" / TOKEN_FILE
+        leg_tok.parent.mkdir(parents=True, exist_ok=True)
+        leg_doc = antigravity_auth("r14-legacy@example.test", now=NOW)
+        leg_raw = json_bytes(leg_doc)
+        atomic_write(leg_tok, leg_raw)
+        atomic_write(leg_dir / workfolders.TERMINAL_MARKER, json_bytes({
+            "term": "terminal", "exited": True, "outcome": "cancelled", "retry_hash": digest(leg_raw),
+        }))
+        q_pre3 = set(vault_dir.glob("quarantine-*"))
+        with mock.patch.object(self.procs, "cli_enrollment_exited", return_value=True):
+            self.assertEqual(workfolders.sweep_antigravity_logins(engine), 1)
+        self.assertFalse(leg_dir.exists())
+        self.assertIsNotNone(engine.store.find("antigravity", "r14-legacy@example.test"))
+        self.assertEqual(set(vault_dir.glob("quarantine-*")) - q_pre3, set())
+
+        # 4a. Nonblocking `_lookup_leftover` under held `store.lock` (taken AFTER snapshot, inside `_read_login_bytes`):
+        #     `sweep_antigravity_logins` returns 0 promptly without blocking and leaves the folder!
+        nb_dir = work / "agy-login-r14-nb-lookup"
+        nb_tok = nb_dir / ".gemini" / "antigravity-cli" / TOKEN_FILE
+        nb_tok.parent.mkdir(parents=True, exist_ok=True)
+        nb_doc = antigravity_auth("r14-nb-lookup@example.test", now=NOW)
+        atomic_write(nb_tok, json_bytes(nb_doc))
+        atomic_write(nb_dir / workfolders.TERMINAL_MARKER, json_bytes({"term": "terminal", "exited": True}))
+        orig_read_login = workfolders._read_login_bytes
+        lock_held4a = threading.Event()
+        lock_rel4a = threading.Event()
+        holder4a = []
+
+        def hold_lock_on_read(*args, **kwargs):
+            data = orig_read_login(*args, **kwargs)
+            if not holder4a:
+                def hold():
+                    with engine.store.lock:
+                        lock_held4a.set()
+                        lock_rel4a.wait(5.0)
+                t = threading.Thread(target=hold, daemon=True)
+                t.start()
+                holder4a.append(t)
+                self.assertTrue(lock_held4a.wait(5.0))
+            return data
+
+        done4a = threading.Event()
+        res4a = []
+        with mock.patch.object(workfolders, "_read_login_bytes", side_effect=hold_lock_on_read), \
+             mock.patch.object(self.procs, "cli_enrollment_exited", return_value=True):
+            t_sw = threading.Thread(
+                target=lambda: (res4a.append(workfolders.sweep_antigravity_logins(engine)), done4a.set()),
+                daemon=True,
+            )
+            t_sw.start()
+            self.assertTrue(done4a.wait(2.0), "_lookup_leftover must not block on store.lock")
+            t_sw.join(2.0)
+        lock_rel4a.set()
+        if holder4a:
+            holder4a[0].join(5.0)
+        self.assertEqual(res4a, [0])
+        self.assertTrue(nb_dir.exists())
+
+        # 4b. Nonblocking `clear_pending_marker` under held `store.lock` (taken inside `remove_work_directory`):
+        #     `sweep_antigravity_logins` returns 1 promptly, queues `_SQLITE_DELETE_PENDING`, and the NEXT
+        #     uncontended `sweep_antigravity_logins` flushes the SQLite entry even with zero folders remaining!
+        engine.store.set_settings({
+            "antigravity_pending_markers": {nb_dir.name: {"exited": True}},
+        })
+        orig_rm_work = facts_mac.remove_work_directory
+        lock_held4b = threading.Event()
+        lock_rel4b = threading.Event()
+        holder4b = []
+
+        def hold_lock_on_rm(folder, root):
+            orig_rm_work(folder, root)
+            if folder == nb_dir and not holder4b:
+                def hold():
+                    with engine.store.lock:
+                        lock_held4b.set()
+                        lock_rel4b.wait(5.0)
+                t = threading.Thread(target=hold, daemon=True)
+                t.start()
+                holder4b.append(t)
+                self.assertTrue(lock_held4b.wait(5.0))
+
+        done4b = threading.Event()
+        res4b = []
+        with mock.patch.object(facts_mac, "remove_work_directory", side_effect=hold_lock_on_rm), \
+             mock.patch.object(self.procs, "cli_enrollment_exited", return_value=True):
+            t_sw2 = threading.Thread(
+                target=lambda: (res4b.append(workfolders.sweep_antigravity_logins(engine)), done4b.set()),
+                daemon=True,
+            )
+            t_sw2.start()
+            self.assertTrue(done4b.wait(2.0), "clear_pending_marker(nonblocking=True) must not block on store.lock")
+            t_sw2.join(2.0)
+        self.assertIn(nb_dir.name, workfolders._SQLITE_DELETE_PENDING)
+        lock_rel4b.set()
+        if holder4b:
+            holder4b[0].join(5.0)
+        self.assertEqual(res4b, [1])
+        self.assertFalse(nb_dir.exists())
+        self.assertIn(nb_dir.name, engine.store.setting("antigravity_pending_markers", {}) or {})
+        self.assertEqual(workfolders.sweep_antigravity_logins(engine), 0)
+        self.assertNotIn(nb_dir.name, workfolders._SQLITE_DELETE_PENDING)
+        self.assertNotIn(nb_dir.name, engine.store.setting("antigravity_pending_markers", {}) or {})
+
+        # 5. Markerless `agy-login-*` folder past LAUNCH_GRACE: `_terminal_running` MUST NOT re-read SQLite!
+        ml_dir = work / "agy-login-r14-markerless"
+        ml_dir.mkdir(parents=True, exist_ok=True)
+        old_ts = time.time() - workfolders.LAUNCH_GRACE - 10
+        os.utime(ml_dir, (old_ts, old_ts))
+        in_term_running = [False]
+        store_reads_in_term = []
+        orig_term_run = workfolders._terminal_running
+
+        def wrap_term_run(*args, **kwargs):
+            in_term_running[0] = True
+            try:
+                return orig_term_run(*args, **kwargs)
+            finally:
+                in_term_running[0] = False
+
+        def watch_setting(key, default=None):
+            if in_term_running[0]:
+                store_reads_in_term.append(key)
+            return orig_setting(key, default)
+
+        with mock.patch.object(workfolders, "_terminal_running", side_effect=wrap_term_run), \
+             mock.patch.object(engine.store, "setting", side_effect=watch_setting):
+            self.assertEqual(workfolders.sweep_antigravity_logins(engine), 1)
+        self.assertEqual(store_reads_in_term, [])
+        self.assertFalse(ml_dir.exists())
+
+        # 6a. Retry folder for existing account where vault already holds a FRESHER token (`_offer` -> "kept"):
+        #     quarantined WITHOUT false "could not be saved automatically" warning notice!
+        fresh_v1 = antigravity_auth("r14-kept@example.test", now=NOW)
+        fresh_v2 = antigravity_auth("r14-kept@example.test", now=NOW + 600)
+        kept_id = engine.accounts.save("antigravity", fresh_v2, self.agy.identity(fresh_v2), source="login")
+        with mock.patch.object(self.procs, "launch_antigravity_login", side_effect=fake_launch), \
+             mock.patch.object(self.procs, "cli_enrollment_exited", return_value=False):
+            self.act("add")
+            flow6a = engine.login["_flow"]
+            home6a = flow6a.home
+            atomic_write(flow6a.adapter.token_path, json_bytes(fresh_v1))
+            with mock.patch.object(engine.accounts, "save", side_effect=RuntimeError("db busy")):
+                self.act("cancel-login")
+        n_pre6a = len(engine.snapshot()["notices"])
+        q_pre6a = set(vault_dir.glob("quarantine-*"))
+        with mock.patch.object(self.procs, "cli_enrollment_exited", return_value=True):
+            self.assertEqual(workfolders.sweep_antigravity_logins(engine), 1)
+        self.assertFalse(home6a.exists())
+        self.assertEqual(engine.vault.get(kept_id), fresh_v2)
+        self.assertEqual(len(set(vault_dir.glob("quarantine-*")) - q_pre6a), 1)
+        notices6a = engine.snapshot()["notices"][n_pre6a:]
+        self.assertFalse(any("could not be saved automatically" in n["message"].lower() for n in notices6a))
+
+        # 6b. Retry folder for an account the user explicitly REMOVED -> quarantined WITHOUT false
+        #     "could not be saved automatically" warning notice!
+        rm_doc = antigravity_auth("r14-rm-quiet@example.test", now=NOW)
+        rm_id = engine.accounts.save("antigravity", rm_doc, self.agy.identity(rm_doc), source="login")
+        with mock.patch.object(self.procs, "launch_antigravity_login", side_effect=fake_launch), \
+             mock.patch.object(self.procs, "cli_enrollment_exited", return_value=False):
+            self.act("add")
+            flow6b = engine.login["_flow"]
+            home6b = flow6b.home
+            atomic_write(flow6b.adapter.token_path, json_bytes(rm_doc))
+            with mock.patch.object(engine.accounts, "save", side_effect=RuntimeError("db busy")):
+                self.act("cancel-login")
+        engine.accounts.remove(rm_id)
+        n_pre6b = len(engine.snapshot()["notices"])
+        q_pre6b = set(vault_dir.glob("quarantine-*"))
+        with mock.patch.object(self.procs, "cli_enrollment_exited", return_value=True):
+            self.assertEqual(workfolders.sweep_antigravity_logins(engine), 1)
+        self.assertFalse(home6b.exists())
+        self.assertIsNone(engine.store.find("antigravity", "r14-rm-quiet@example.test"))
+        self.assertEqual(len(set(vault_dir.glob("quarantine-*")) - q_pre6b), 1)
+        notices6b = engine.snapshot()["notices"][n_pre6b:]
+        self.assertFalse(any("could not be saved automatically" in n["message"].lower() for n in notices6b))
+
+        # 7. Same-account retry folder for an existing saved account whose file became INCOMPLETE (e.g. missing
+        #    refresh_token) -> MUST be quarantined with notice instead of silently deleted without backup!
+        inc_full = antigravity_auth("r14-inc-retry@example.test", now=NOW)
+        inc_id = engine.accounts.save("antigravity", inc_full, self.agy.identity(inc_full), source="login")
+        with mock.patch.object(self.procs, "launch_antigravity_login", side_effect=fake_launch), \
+             mock.patch.object(self.procs, "cli_enrollment_exited", return_value=False):
+            self.act("add")
+            flow7 = engine.login["_flow"]
+            home7 = flow7.home
+            atomic_write(flow7.adapter.token_path, json_bytes(inc_full))
+            with mock.patch.object(engine.accounts, "save", side_effect=RuntimeError("db busy")):
+                self.act("cancel-login")
+        inc_partial = dict(inc_full)
+        inc_partial["token"] = {"access_token": "partial-only", "token_type": "Bearer"}
+        atomic_write(home7 / ".gemini" / "antigravity-cli" / TOKEN_FILE, json_bytes(inc_partial))
+        n_pre7 = len(engine.snapshot()["notices"])
+        q_pre7 = set(vault_dir.glob("quarantine-*"))
+        with mock.patch.object(self.procs, "cli_enrollment_exited", return_value=True):
+            self.assertEqual(workfolders.sweep_antigravity_logins(engine), 1)
+        self.assertFalse(home7.exists())
+        self.assertEqual(engine.vault.get(inc_id), inc_full)
+        self.assertEqual(len(set(vault_dir.glob("quarantine-*")) - q_pre7), 1)
+        notices7 = engine.snapshot()["notices"][n_pre7:]
+        self.assertTrue(any("kept in quarantine" in n["message"].lower() for n in notices7))
 
 
     def test_consent_expiring_right_before_store_write_aborts_without_mutating(self):

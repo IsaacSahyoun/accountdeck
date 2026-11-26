@@ -37,6 +37,7 @@ ENROLL_LOCK = threading.Lock()
 _PENDING_LOCK = threading.Lock()
 _PENDING_MARKERS: dict[str, dict] = {}
 _SQLITE_PENDING: set[str] = set()
+_SQLITE_DELETE_PENDING: set[str] = set()
 _UNSAFE_TOKEN = object()
 _WARNED_UNSAFE: set[str] = set()
 
@@ -47,6 +48,10 @@ def _id_hash(identity: str) -> str:
 
 def _is_id_hash(key: str) -> bool:
     return isinstance(key, str) and len(key) == 64 and all(c in "0123456789abcdef" for c in key)
+
+
+def _has_retry_marker(eff) -> bool:
+    return isinstance(eff, dict) and bool(eff.get("retry_identity_hash") or eff.get("retry_hash"))
 
 
 def current_remove_seq(store) -> int:
@@ -89,7 +94,7 @@ def was_removed(store, identity: str | None, since_seq: int = 0) -> bool:
 
 def _durable_pending_fields(updates: dict) -> dict:
     out = {}
-    for key in ("outcome", "exited", "remove_seq", "quarantined_hash", "retry_identity_hash"):
+    for key in ("outcome", "exited", "remove_seq", "quarantined_hash", "retry_hash", "retry_identity_hash"):
         if updates.get(key) is not None:
             out[key] = updates[key]
     if updates.get("saved_identity"):
@@ -117,6 +122,7 @@ def defer_marker(folder: Path, updates: dict, *, store=None) -> bool:
     work-folder marker write still survives a crash/restart."""
     key = str(folder)
     with _PENDING_LOCK:
+        _SQLITE_DELETE_PENDING.discard(folder.name)
         cur = dict(_PENDING_MARKERS.get(key) or {})
         cur.update({k: v for k, v in updates.items() if v is not None})
         _PENDING_MARKERS[key] = cur
@@ -153,17 +159,53 @@ def _persist_pending_key(store, key: str) -> None:
             _SQLITE_PENDING.discard(key)
 
 
+def _delete_pending_sqlite_locked(store, folder_names: list[str]) -> None:
+    all_pending = dict(store.setting("antigravity_pending_markers", {}) or {})
+    changed = False
+    for name in folder_names:
+        with _PENDING_LOCK:
+            if any(Path(k).name == name for k in _PENDING_MARKERS):
+                _SQLITE_DELETE_PENDING.discard(name)
+                continue
+        if name in all_pending:
+            all_pending.pop(name, None)
+            changed = True
+    if changed:
+        store.set_settings({"antigravity_pending_markers": all_pending})
+    with _PENDING_LOCK:
+        for name in folder_names:
+            if not any(Path(k).name == name for k in _PENDING_MARKERS):
+                _SQLITE_DELETE_PENDING.discard(name)
+
+
+def _flush_pending_deletes(store, folder_names: list[str], *, nonblocking: bool = False) -> None:
+    try:
+        if nonblocking:
+            if not store.lock.acquire(blocking=False):
+                return
+            try:
+                _delete_pending_sqlite_locked(store, folder_names)
+            finally:
+                store.lock.release()
+        else:
+            with store.lock:
+                _delete_pending_sqlite_locked(store, folder_names)
+    except Exception:
+        pass
+
+
 def retry_pending_sqlite(store, *, nonblocking: bool = False) -> None:
-    """Retries deferred SQLite pending-marker writes that failed while the disk was full, without touching
-    marker files or acquiring ENROLL_LOCK. Validates pending state inside `store.lock` so a concurrent
-    `clear_pending_marker` can never be undone. In `nonblocking` tick mode, skips cleanly when ENROLL_LOCK
-    or `store.lock` is contended so the tick thread never stalls on those Python locks."""
+    """Retries deferred SQLite pending-marker writes and deletes without touching marker files or acquiring
+    ENROLL_LOCK. Validates pending state inside `store.lock` so a concurrent `clear_pending_marker` or
+    `defer_marker` can never be undone. In `nonblocking` tick mode, skips cleanly when ENROLL_LOCK or
+    `store.lock` is contended so the tick thread does not stall on those locks."""
     if store is None or (nonblocking and ENROLL_LOCK.locked()):
         return
     with _PENDING_LOCK:
-        if not _SQLITE_PENDING:
-            return
         keys = list(_SQLITE_PENDING)
+        deletes = list(_SQLITE_DELETE_PENDING)
+    if deletes:
+        _flush_pending_deletes(store, deletes, nonblocking=nonblocking)
     for key in keys:
         if nonblocking and ENROLL_LOCK.locked():
             return
@@ -196,22 +238,19 @@ def clear_pending_marker(folder: Path, *, store=None, nonblocking: bool = False)
     try:
         if nonblocking:
             if not store.lock.acquire(blocking=False):
+                with _PENDING_LOCK:
+                    _SQLITE_DELETE_PENDING.add(folder.name)
                 return
             try:
-                all_pending = dict(store.setting("antigravity_pending_markers", {}) or {})
-                if folder.name in all_pending:
-                    all_pending.pop(folder.name, None)
-                    store.set_settings({"antigravity_pending_markers": all_pending})
+                _delete_pending_sqlite_locked(store, [folder.name])
             finally:
                 store.lock.release()
         else:
             with store.lock:
-                all_pending = dict(store.setting("antigravity_pending_markers", {}) or {})
-                if folder.name in all_pending:
-                    all_pending.pop(folder.name, None)
-                    store.set_settings({"antigravity_pending_markers": all_pending})
+                _delete_pending_sqlite_locked(store, [folder.name])
     except Exception:
-        pass
+        with _PENDING_LOCK:
+            _SQLITE_DELETE_PENDING.add(folder.name)
 
 
 def _read_marker(folder: Path, *, store=None, include_pending: bool = True,
@@ -251,8 +290,8 @@ def _read_marker(folder: Path, *, store=None, include_pending: bool = True,
     return {**(disk or {}), **(durable or {}), **pending}
 
 
-def _terminal_running(engine, folder: Path, marker: dict | None = None) -> bool:
-    if marker is None:
+def _terminal_running(engine, folder: Path, marker: dict | None = None, *, marker_loaded: bool = False) -> bool:
+    if marker is None and not marker_loaded:
         marker = _read_marker(folder, store=getattr(engine, "store", None))
     if marker is None:
         return False
@@ -310,7 +349,7 @@ def _update_marker(folder: Path, updates: dict, *, if_exists: bool = False, nonb
 
 def _flush_pending_marker(folder: Path, *, store=None, nonblocking: bool = False) -> None:
     """Flushes deferred marker updates to disk on non-tick paths (startup sweep); tick sweeps never stall
-    on synchronous F_FULLFSYNC retries and rely on `_read_marker(..., store=engine.store)` instead."""
+    on synchronous F_FULLFSYNC retries and rely on `_read_marker(..., pending_db=...)` instead."""
     if nonblocking:
         return
     key = str(folder)
@@ -364,7 +403,7 @@ def _sweep_folder(engine, work: Path, folder: Path, kind, *, nonblocking: bool =
         _flush_pending_marker(folder, store=engine.store, nonblocking=False)
     marker_store = None if nonblocking else engine.store
     marker = _read_marker(folder, store=marker_store, pending_db=pending_db) if is_agy_login else None
-    if helper_running(folder) or _terminal_running(engine, folder, marker):
+    if helper_running(folder) or _terminal_running(engine, folder, marker, marker_loaded=is_agy_login):
         if not nonblocking:
             diagnostics.log("work.left", "warning")
         return False
@@ -411,17 +450,20 @@ def sweep(engine) -> int:
 
 
 def sweep_antigravity_logins(engine) -> int:
-    """Tick-time cleanup for deferred `agy-login-*` folders once their Terminal window exits. Skips cleanly
-    when `ENROLL_LOCK` or `store.lock` is contended so the tick thread does not block on those Python locks."""
+    """Tick-time cleanup for deferred `agy-login-*` folders once their Terminal window exits. Entry,
+    pending-marker reads/deletes, and leftover lookup skip cleanly when `ENROLL_LOCK` or `store.lock` is
+    contended; saving or quarantining a ready login still runs the normal synchronous store/vault write."""
+    if ENROLL_LOCK.locked():
+        return 0
+    store = getattr(engine, "store", None)
+    retry_pending_sqlite(store, nonblocking=True)
     work = Path(engine.paths.data_dir) / "work"
     try:
         has_folders = any(entry.name.startswith("agy-login-") for entry in work.iterdir())
     except FileNotFoundError:
         return 0
-    if not has_folders or ENROLL_LOCK.locked():
+    if not has_folders:
         return 0
-    store = getattr(engine, "store", None)
-    retry_pending_sqlite(store, nonblocking=True)
     pending_db = None
     if store is not None:
         if not store.lock.acquire(blocking=False):
@@ -430,7 +472,7 @@ def sweep_antigravity_logins(engine) -> int:
             try:
                 pending_db = dict(store.setting("antigravity_pending_markers", {}) or {})
             except Exception:
-                pending_db = {}
+                return 0
         finally:
             store.lock.release()
     if not ENROLL_LOCK.acquire(blocking=False):
@@ -495,10 +537,10 @@ def _read_login_bytes(client, path: Path, root: Path | None, *, engine=None, is_
         return None
 
 
-def _quarantine_leftover(engine, client, key, raw, *, eff=None) -> bool:
+def _quarantine_leftover(engine, client, key, raw, *, eff=None, notify: bool = True) -> bool:
     engine.vault.quarantine(key, raw)
     diagnostics.log("work.kept_for_review", "warning", provider=client)
-    if client == "antigravity" and isinstance(eff, dict) and eff.get("retry_identity_hash"):
+    if notify and client == "antigravity" and _has_retry_marker(eff):
         engine.notice(
             "Your pending Antigravity sign-in could not be saved automatically and was kept in quarantine instead.",
             "warning",
@@ -506,31 +548,66 @@ def _quarantine_leftover(engine, client, key, raw, *, eff=None) -> bool:
     return True
 
 
-def _lookup_leftover(engine, client, identity, *, is_login: bool, eff, nonblocking: bool):
+def _lookup_leftover(engine, client, identity, raw_hash, *, is_login: bool, eff, nonblocking: bool):
     store = engine.store
     if nonblocking and store is not None:
         if not store.lock.acquire(blocking=False):
-            return True, False, None
+            return True, False, False, None
     try:
-        login_blocked = False
+        removed_blocked = False
+        cancelled_blocked = False
         if is_login and client == "antigravity":
-            removed = was_removed(store, identity, int(eff.get("remove_seq") or 0))
-            cancelled_blocked = eff.get("outcome") == "cancelled" and (
-                not identity or eff.get("retry_identity_hash") != _id_hash(identity)
+            removed_blocked = was_removed(store, identity, int(eff.get("remove_seq") or 0))
+            retry_match = (
+                (identity and eff.get("retry_identity_hash") == _id_hash(identity))
+                or (not eff.get("retry_identity_hash") and eff.get("retry_hash") == raw_hash)
             )
-            login_blocked = removed or cancelled_blocked
+            cancelled_blocked = eff.get("outcome") == "cancelled" and not retry_match
         row = store.find(client, identity) if identity else None
-        return False, login_blocked, row
+        return False, removed_blocked or cancelled_blocked, removed_blocked, row
     finally:
         if nonblocking and store is not None:
             store.lock.release()
 
 
+def _keep_existing(engine, client, key, doc, raw, *, is_login: bool, root, eff, identity, nonblocking: bool):
+    """Handles a leftover login whose identity matches an existing unfrozen row. Returns
+    `(done, result, login_blocked, removed_blocked, removed_concurrently)`."""
+    if not WHOLE[client](doc):
+        if is_login and client == "antigravity" and _has_retry_marker(eff):
+            return True, _quarantine_leftover(engine, client, key, raw, eff=eff, notify=True), False, False, False
+        return True, True, False, False, False
+    lock = engine.accounts.lock_for(key)
+    acquired = lock.acquire(blocking=False) if nonblocking else lock.acquire(timeout=engine.accounts.lock_wait)
+    if not acquired:
+        if nonblocking:
+            if is_login and client == "antigravity" and root is not None:
+                _update_marker(root, {"seen_account": key}, nonblocking=True)
+            return True, False, False, False, False
+        raise DeckError(BUSY_ACCOUNT, "busy")
+    try:
+        row = engine.store.account(key)
+        if (is_login and client == "antigravity"
+                and was_removed(engine.store, identity, int(eff.get("remove_seq") or 0))):
+            return False, False, True, True, row is None
+        if row is not None and not is_frozen(row):
+            ans = _offer(engine, client, key, doc)
+            if ans == "accepted":
+                diagnostics.log("work.login_saved", "warning", provider=client,
+                                account=diagnostics.account_ref(key))
+                return True, True, False, False, False
+            return True, _quarantine_leftover(engine, client, key, raw, eff=eff, notify=(ans != "kept")), False, False, False
+        return False, False, False, False, row is None
+    finally:
+        lock.release()
+
+
 def _keep(engine, client, path, *, root=None, is_login=False, marker=None, nonblocking=False,
           pending_db: dict | None = None) -> bool:
-    """Stores the login at `path` when it is worth keeping. Returns False if `nonblocking` and the account's
-    lock or `store.lock` is currently held, or if a safety check refused to read the file (caller leaves the
-    folder intact). Raises on I/O or vault error."""
+    """Stores the login at `path` when it is worth keeping. In `nonblocking` mode, returns False if the
+    initial `store.lock` lookup or the account lock is held (a ready save or quarantine still uses the normal
+    synchronous store/vault write), or if a safety check refused to read the file (caller leaves the folder
+    intact). Raises on I/O or vault error."""
     raw = _read_login_bytes(client, path, root, engine=engine, is_login=is_login)
     if raw is _UNSAFE_TOKEN:
         return False
@@ -552,39 +629,24 @@ def _keep(engine, client, path, *, root=None, is_login=False, marker=None, nonbl
         doc = None
     key = client + "-leftover"
     identity = GUARDS[client][0](doc) if isinstance(doc, dict) else None
-    busy, login_blocked, row = _lookup_leftover(engine, client, identity, is_login=is_login,
-                                                eff=eff, nonblocking=nonblocking)
+    busy, login_blocked, removed_blocked, row = _lookup_leftover(
+        engine, client, identity, raw_hash, is_login=is_login, eff=eff, nonblocking=nonblocking)
     if busy:
         return False
     removed_concurrently = False
     if row is not None and not is_frozen(row) and not login_blocked:
-        if not WHOLE[client](doc):
-            return True
         key = row["id"]
-        lock = engine.accounts.lock_for(key)
-        acquired = lock.acquire(blocking=False) if nonblocking else lock.acquire(timeout=engine.accounts.lock_wait)
-        if not acquired:
-            if nonblocking:
-                if is_login and client == "antigravity" and root is not None:
-                    _update_marker(root, {"seen_account": key}, nonblocking=True)
-                return False
-            raise DeckError(BUSY_ACCOUNT, "busy")
-        try:
-            row = engine.store.account(key)
-            if (is_login and client == "antigravity"
-                    and was_removed(engine.store, identity, int(eff.get("remove_seq") or 0))):
-                login_blocked = True
-            elif row is not None and not is_frozen(row):
-                if _offer(engine, client, key, doc) == "accepted":
-                    diagnostics.log("work.login_saved", "warning", provider=client,
-                                    account=diagnostics.account_ref(key))
-                    return True
-                return _quarantine_leftover(engine, client, key, raw, eff=eff)
-            if row is None:
-                removed_concurrently = True
-                key = client + "-leftover"
-        finally:
-            lock.release()
+        done, result, lb, rb, rc = _keep_existing(
+            engine, client, key, doc, raw, is_login=is_login, root=root, eff=eff,
+            identity=identity, nonblocking=nonblocking)
+        if done:
+            return result
+        login_blocked = login_blocked or lb
+        removed_blocked = removed_blocked or rb
+        removed_concurrently = rc
+        if removed_concurrently:
+            row = None
+            key = client + "-leftover"
     if is_login and client == "antigravity" and row is None and isinstance(doc, dict) and WHOLE[client](doc):
         saved_match = eff.get("outcome") == "saved" and (
             eff.get("saved_identity") == identity
@@ -592,14 +654,17 @@ def _keep(engine, client, path, *, root=None, is_login=False, marker=None, nonbl
         )
         if saved_match:
             return True
-        if (not removed_concurrently and not login_blocked
-                and not was_removed(engine.store, identity, int(eff.get("remove_seq") or 0))
-                and not eff.get("seen_account") and not invalid_marker):
-            saved = engine.accounts.save("antigravity", doc, antigravity.Antigravity.identity(doc),
-                                         source="login", owner="v2")
-            diagnostics.log("work.login_saved", "warning", provider=client, account=diagnostics.account_ref(saved))
-            return True
-    return _quarantine_leftover(engine, client, key, raw, eff=eff)
+        if not removed_concurrently and not login_blocked and not eff.get("seen_account") and not invalid_marker:
+            if was_removed(engine.store, identity, int(eff.get("remove_seq") or 0)):
+                removed_blocked = True
+            else:
+                saved = engine.accounts.save("antigravity", doc, antigravity.Antigravity.identity(doc),
+                                             source="login", owner="v2")
+                diagnostics.log("work.login_saved", "warning", provider=client,
+                                account=diagnostics.account_ref(saved))
+                return True
+    return _quarantine_leftover(engine, client, key, raw, eff=eff,
+                                notify=not (removed_blocked or removed_concurrently))
 
 
 def _offer(engine, client, key, doc):

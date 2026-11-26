@@ -550,8 +550,8 @@ class AntigravityCredStore:
         session_guard -> Keychain -> file -> consent` right before `os.replace`, `replace=False` create-only on
         signed-out Keychain switches plus post-add fallback recheck, and `verify` checking for running sessions
         immediately afterward). Because macOS has no cross-resource transaction spanning libproc, Keychain and
-        rename, a session starting during the fast second Keychain compare or the OS write is caught post-write
-        rather than prevented pre-write."""
+        rename, a session starting during the fast second Keychain compare or the OS write that is still
+        running when `verify` scans is caught post-write rather than prevented pre-write."""
         data = json_bytes(doc)
         if len(data) > MAX_TOKEN_BYTES:
             raise DeckError("Antigravity's token file is too large to write safely.", "unsupported")
