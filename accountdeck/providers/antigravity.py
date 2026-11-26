@@ -401,6 +401,17 @@ class AntigravityCredStore:
             if is_complete_login(before_doc) and not self.fits_keychain(encode_keyring(before_doc)):
                 raise DeckError(TOO_LARGE, "unsupported")
 
+    def _is_create_conflict(self, exc, text: str) -> bool:
+        reason = getattr(exc, "reason", None)
+        if reason == "duplicate":
+            return True
+        if reason != "failed":
+            return False
+        try:
+            return self._get_keychain() not in (None, text)
+        except DeckError:
+            return False
+
     def _write_keychain(self, tx, text: str, before: str | None, file_before: bytes | None,
                         before_mutate, check_consent, mark_write, unmark_write,
                         preserve_primary, preserve_fallback) -> None:
@@ -436,9 +447,32 @@ class AntigravityCredStore:
             keychain.set(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, text, keychain=self.keychain,
                          replace=(before is not None), stdin_only=True)
         except keychain.KeychainError as exc:
-            if before is None and getattr(exc, "reason", None) == "duplicate" and unmark_write is not None:
-                unmark_write()
+            if before is None and self._is_create_conflict(exc, text):
+                if unmark_write is not None:
+                    unmark_write()
+                raise DeckError("The outgoing sign-in changed.", "identity") from None
             raise _keychain_error(exc) from None
+        if before is None:
+            late_file = self.read_file_raw()
+            if late_file is not None:
+                preserved = False
+                try:
+                    if preserve_fallback is not None:
+                        preserve_fallback(late_file, primary_raw=None)
+                    preserved = True
+                except DeckError as exc:
+                    if exc.code == "identity":
+                        preserved = True
+                    raise
+                finally:
+                    if preserved and self._get_keychain() == text:
+                        try:
+                            keychain.delete(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, keychain=self.keychain)
+                            if unmark_write is not None:
+                                unmark_write()
+                        except keychain.KeychainError:
+                            pass
+                raise DeckError("The outgoing sign-in changed.", "identity")
         if file_before is not None:
             try:
                 current_file = self.read_file_raw()
@@ -462,20 +496,19 @@ class AntigravityCredStore:
             "after": digest(data),
         })
         tx.save()
-        if before_mutate is not None:
-            before_mutate()
-        if (self.use_keychain and self._get_keychain() is not None) or self.read_file_raw() != file_before:
-            raise DeckError("The outgoing sign-in changed.", "identity")
-        if before_mutate is not None:
-            before_mutate()
-        if (self.use_keychain and self._get_keychain() is not None) or self.read_file_raw() != file_before:
-            raise DeckError("The outgoing sign-in changed.", "identity")
+        def _verify_file_live() -> None:
+            if before_mutate is not None:
+                before_mutate()
+            if (self.use_keychain and self._get_keychain() is not None) or self.read_file_raw() != file_before:
+                raise DeckError("The outgoing sign-in changed.", "identity")
+
+        _verify_file_live()
+        _verify_file_live()
         if check_consent is not None:
             check_consent()
 
         def _before_replace() -> None:
-            if (self.use_keychain and self._get_keychain() is not None) or self.read_file_raw() != file_before:
-                raise DeckError("The outgoing sign-in changed.", "identity")
+            _verify_file_live()
             if check_consent is not None:
                 check_consent()
             if mark_write is not None:
@@ -488,10 +521,11 @@ class AntigravityCredStore:
               preserve_primary=None, preserve_fallback=None) -> None:
         """Writes `doc` as the live sign-in through `tx` (supports DryRun). Preserves exact outgoing primary and
         fallback snapshots before `tx.save()`, then runs `before_mutate -> live compare -> before_mutate ->
-        live compare -> check_consent` (with `before_replace` staging + F_FULLFSYNC before the final file
-        check and `os.replace`, and `replace=False` create-only on signed-out Keychain switches). Because macOS
-        has no cross-resource transaction spanning libproc, Keychain and rename, a session starting during the
-        final cached read or a Keychain write between get and set remains an accepted OS boundary."""
+        live compare -> check_consent` (with `before_replace` running `before_mutate -> Keychain -> file ->
+        consent` after staging + F_FULLFSYNC right before `os.replace`, and `replace=False` create-only on
+        signed-out Keychain switches plus post-add fallback recheck). Because macOS has no cross-resource
+        transaction spanning libproc, Keychain and rename, a session starting or a Keychain write arriving
+        between the final check and the OS mutation call remains an accepted OS boundary."""
         data = json_bytes(doc)
         if len(data) > MAX_TOKEN_BYTES:
             raise DeckError("Antigravity's token file is too large to write safely.", "unsupported")
@@ -525,16 +559,18 @@ class AntigravityCredStore:
         except keychain.KeychainError as exc:
             raise _keychain_error(exc) from None
 
-    def write_keychain_raw(self, text: str) -> None:
+    def write_keychain_raw(self, text: str, *, replace: bool = True) -> None:
         """Writes `text` to Keychain strictly via `security -i` stdin (never `-X` argv)."""
         if not self.use_keychain:
             return
         if not self.fits_keychain(text):
             raise DeckError(TOO_LARGE, "unsupported")
         try:
-            keychain.set(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, text, keychain=self.keychain, replace=True,
+            keychain.set(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, text, keychain=self.keychain, replace=replace,
                          stdin_only=True)
         except keychain.KeychainError as exc:
+            if not replace and self._is_create_conflict(exc, text):
+                raise DeckError("The outgoing sign-in changed.", "identity") from None
             raise _keychain_error(exc) from None
 
 

@@ -402,6 +402,14 @@ def _verify_file_boundary(agy, snap_file) -> None:
                                    "Review the active account.")
 
 
+def _before_recover_replace(ctx, agy, snap_file, expected_kc: str | None) -> None:
+    """Runs process scan -> Keychain check -> file boundary check right after F_FULLFSYNC and before os.replace."""
+    if processes(ctx)[1].pairs:
+        raise recovery.StillNeeded(DeckError("Antigravity started while recovering.", "busy"), "Close it first.")
+    _check_kc_unchanged(agy, expected_kc)
+    _verify_file_boundary(agy, snap_file)
+
+
 def _unlink_best_effort(path: Path) -> bool:
     try:
         path.unlink(missing_ok=True)
@@ -418,29 +426,102 @@ def _reconcile_keychain_fallback(ctx, agy, recorded_file_before: bytes | None, s
         ctx.engine.notice(f"Antigravity's fallback file ({agy.token_path}) could not be read and was left untouched.",
                           "warning")
         return
+    conflicting_recorded = (
+        recorded_file_before is not None
+        and has_identity_conflict(_parse_store_doc("file", recorded_file_before))
+    )
+    if conflicting_recorded:
+        ctx.vault.quarantine("antigravity-recover", recorded_file_before)
+        ctx.engine.notice(
+            "Antigravity's interrupted switch record held a fallback file with conflicting account emails; "
+            "it was quarantined instead of restored.", "warning")
     _verify_file_boundary(agy, snap_file)
     if snap_file is not None and snap_file != recorded_file_before and outgoing:
         snap_doc = _parse_store_doc("file", snap_file)
         if (is_complete_login(snap_doc) and identity_key(snap_doc) == outgoing
                 and spent_mark(snap_doc) not in (spent or ())):
             return
+    if conflicting_recorded:
+        if snap_file is not None and not _unlink_best_effort(agy.token_path):
+            ctx.engine.notice(f"Antigravity's extra fallback file ({agy.token_path}) could not be removed.",
+                              "warning")
+        return
+    if recorded_file_before is not None:
+        if snap_file != recorded_file_before:
+            atomic_write(agy.token_path, recorded_file_before,
+                         before_replace=lambda: _before_recover_replace(ctx, agy, snap_file, expected_kc))
+        return
+    if snap_file is not None and not _unlink_best_effort(agy.token_path):
+        ctx.engine.notice(f"Antigravity's extra fallback file ({agy.token_path}) could not be removed.", "warning")
+
+
+def _live_oversized_outgoing(agy, outgoing: str | None, spent: set[str], snap_kc: str | None,
+                             snap_file, restored_doc) -> str | None:
+    """Checks whether the live primary store already holds an authoritative complete unspent login for `outgoing`
+    that should be kept (identical Keychain tokens, or oversized live primary at least as fresh as `restored_doc`)."""
+    if not outgoing:
+        return None
+    if isinstance(snap_kc, str):
+        snap_doc = _parse_store_doc("keychain", snap_kc)
+        if is_complete_login(snap_doc) and identity_key(snap_doc) == outgoing and spent_mark(snap_doc) not in spent:
+            if restored_doc is not None and token_section(snap_doc) == token_section(restored_doc):
+                return "keep_kc"
+            if not agy.store.fits_keychain(snap_kc) and (
+                    restored_doc is None or freshness(snap_doc) >= freshness(restored_doc)):
+                return "keep_kc"
+    elif isinstance(snap_file, bytes):
+        file_doc = _parse_store_doc("file", snap_file)
+        if (is_complete_login(file_doc) and identity_key(file_doc) == outgoing
+                and spent_mark(file_doc) not in spent and not agy.store.fits_keychain(encode_keyring(file_doc))
+                and (restored_doc is None or freshness(file_doc) >= freshness(restored_doc))):
+            return "keep_file_oversized"
+    return None
+
+
+def _signed_out_restore(ctx, tx, agy, recorded_file_before, snap_kc, snap_file) -> str:
+    """Restores a signed-out Keychain switch record, preserving any concurrent external sign-in when the
+    interrupted switch never wrote the live store."""
+    kc_change = (tx.doc.get("keychain_changes") or [{}])[0]
+    recorded_after = kc_change.get("after")
+    recorded_target = tx.doc.get("target")
+    snap_doc = _parse_store_doc("keychain", snap_kc) if isinstance(snap_kc, str) else None
+    wrote_kc = snap_kc is not None and (
+        (isinstance(recorded_after, str) and len(recorded_after) == 64
+         and digest(snap_kc.encode("ascii")) == recorded_after)
+        or (recorded_target and is_complete_login(snap_doc) and identity_key(snap_doc) == recorded_target)
+    )
+    if (snap_kc is not None and not wrote_kc) or (
+            snap_kc is None and recorded_file_before is None and snap_file is not None):
+        _check_kc_unchanged(agy, snap_kc)
+        ctx.engine.notice(
+            "Antigravity's interrupted switch did not replace your sign-in; your current sign-in was kept.",
+            "info")
+        return "Antigravity kept your current sign-in."
+    _check_kc_unchanged(agy, snap_kc)
+    if snap_kc is not None:
+        agy.store.clear_keychain()
+    restored_file = False
     if recorded_file_before is not None:
         if has_identity_conflict(_parse_store_doc("file", recorded_file_before)):
             ctx.vault.quarantine("antigravity-recover", recorded_file_before)
             ctx.engine.notice(
-                "Antigravity's interrupted switch record held a fallback file with conflicting account emails; "
-                "it was quarantined instead of restored.", "warning")
-            if snap_file is not None and not _unlink_best_effort(agy.token_path):
-                ctx.engine.notice(f"Antigravity's extra fallback file ({agy.token_path}) could not be removed.",
-                                  "warning")
-            return
-        if snap_file != recorded_file_before:
-            atomic_write(agy.token_path, recorded_file_before,
-                         before_replace=lambda: (_verify_file_boundary(agy, snap_file),
-                                                 _check_kc_unchanged(agy, expected_kc)))
-        return
-    if snap_file is not None and not _unlink_best_effort(agy.token_path):
-        ctx.engine.notice(f"Antigravity's extra fallback file ({agy.token_path}) could not be removed.", "warning")
+                "Antigravity's interrupted switch record held a fallback file with conflicting account "
+                "emails; it was quarantined instead of restored.", "warning")
+            _verify_file_boundary(agy, snap_file)
+            if snap_file is not None:
+                agy.token_path.unlink(missing_ok=True)
+        else:
+            _verify_file_boundary(agy, snap_file)
+            if snap_file != recorded_file_before:
+                atomic_write(agy.token_path, recorded_file_before,
+                             before_replace=lambda: _before_recover_replace(ctx, agy, snap_file, None))
+            restored_file = True
+    else:
+        _verify_file_boundary(agy, snap_file)
+        if snap_file is not None:
+            agy.token_path.unlink(missing_ok=True)
+    _check_kc_unchanged(agy, None)
+    return "Antigravity is back to its previous sign-in." if restored_file else "Antigravity is signed out again."
 
 
 def _restore_target(ctx, tx, agy, use_kc, before_raw, before_doc, recorded_file_before, snap_kc, snap_file):
@@ -452,14 +533,18 @@ def _restore_target(ctx, tx, agy, use_kc, before_raw, before_doc, recorded_file_
     outgoing = tx.doc.get("outgoing") or (identity_key(restored_doc) if is_complete_login(restored_doc) else None)
     restoring_kc_login = bool(use_kc and (restored_doc is not None or isinstance(before_raw, str)))
     _ensure_live_unchanged(ctx, agy, snap_kc, snap_file, file_required=not restoring_kc_login)
+    spent = set((row["flags"] if row else {}).get(ROTATING["antigravity"][1], []))
     kc_val, file_payload = None, None
     if restoring_kc_login:
-        kc_val = encode_keyring(restored_doc) if restored_doc is not None else before_raw
-        if kc_val != snap_kc and restored_doc is not None and isinstance(snap_kc, str):
-            snap_doc = _parse_store_doc("keychain", snap_kc)
-            if (is_complete_login(snap_doc) and identity_key(snap_doc) == outgoing
-                    and token_section(snap_doc) == token_section(restored_doc)):
-                kc_val = snap_kc
+        live_keep = _live_oversized_outgoing(agy, outgoing, spent, snap_kc, snap_file, restored_doc)
+        if live_keep == "keep_file_oversized":
+            msg = ("Antigravity's saved sign-in is too large for a safe keychain write and cannot be restored "
+                   "automatically. Sign in directly with agy in Terminal.")
+            ctx.engine.notice(msg, "warning")
+            raise DeckError(msg, "unsupported")
+        kc_val = snap_kc if live_keep == "keep_kc" else (
+            encode_keyring(restored_doc) if restored_doc is not None else before_raw
+        )
         if kc_val != snap_kc and not agy.store.fits_keychain(kc_val):
             msg = ("Antigravity's saved sign-in is too large for a safe keychain write and cannot be restored "
                    "automatically. Sign in directly with agy in Terminal.")
@@ -472,36 +557,17 @@ def _restore_target(ctx, tx, agy, use_kc, before_raw, before_doc, recorded_file_
                    "automatically. Sign in directly with agy in Terminal.")
             ctx.engine.notice(msg, "warning")
             raise DeckError(msg, "unsupported")
-    spent = set((row["flags"] if row else {}).get(ROTATING["antigravity"][1], []))
     try:
         if use_kc:
             if restoring_kc_login:
                 _check_kc_unchanged(agy, snap_kc)
                 if kc_val != snap_kc:
-                    agy.store.write_keychain_raw(kc_val)
+                    agy.store.write_keychain_raw(kc_val, replace=(snap_kc is not None))
                 _reconcile_keychain_fallback(ctx, agy, recorded_file_before, snap_file,
                                              outgoing=outgoing, spent=spent, expected_kc=kc_val)
                 _check_kc_unchanged(agy, kc_val)
             else:
-                _check_kc_unchanged(agy, snap_kc)
-                if snap_kc is not None:
-                    agy.store.clear_keychain()
-                _verify_file_boundary(agy, snap_file)
-                if recorded_file_before is not None:
-                    if has_identity_conflict(_parse_store_doc("file", recorded_file_before)):
-                        ctx.vault.quarantine("antigravity-recover", recorded_file_before)
-                        ctx.engine.notice(
-                            "Antigravity's interrupted switch record held a fallback file with conflicting account "
-                            "emails; it was quarantined instead of restored.", "warning")
-                        if snap_file is not None:
-                            agy.token_path.unlink(missing_ok=True)
-                    elif snap_file != recorded_file_before:
-                        atomic_write(agy.token_path, recorded_file_before,
-                                     before_replace=lambda: (_verify_file_boundary(agy, snap_file),
-                                                             _check_kc_unchanged(agy, None)))
-                elif snap_file is not None:
-                    agy.token_path.unlink(missing_ok=True)
-                _check_kc_unchanged(agy, None)
+                return _signed_out_restore(ctx, tx, agy, recorded_file_before, snap_kc, snap_file)
         else:
             _check_kc_unchanged(agy, snap_kc)
             if agy.store.use_keychain and snap_kc is not None:
@@ -509,8 +575,7 @@ def _restore_target(ctx, tx, agy, use_kc, before_raw, before_doc, recorded_file_
             _verify_file_boundary(agy, snap_file)
             if file_payload is not None:
                 atomic_write(agy.token_path, file_payload,
-                             before_replace=lambda: (_verify_file_boundary(agy, snap_file),
-                                                     _check_kc_unchanged(agy, None)))
+                             before_replace=lambda: _before_recover_replace(ctx, agy, snap_file, None))
             else:
                 agy.token_path.unlink(missing_ok=True)
             _check_kc_unchanged(agy, None)
@@ -520,7 +585,7 @@ def _restore_target(ctx, tx, agy, use_kc, before_raw, before_doc, recorded_file_
         raise recovery.StillNeeded(exc, "Antigravity's previous sign-in could not be written back.") from None
     if row is not None and restored_doc is not None:
         return f"Antigravity is back on {row['label']}."
-    if restored_doc is not None or before_raw is not None or recorded_file_before is not None:
+    if restored_doc is not None or before_raw is not None:
         return "Antigravity is back to its previous sign-in."
     return "Antigravity is signed out again."
 
@@ -767,7 +832,7 @@ class Enrollment:
     def __init__(self, ctx):
         self.ctx, self.process, self.closed, self._exited = ctx, None, False, False
         self.outcome, self.saved_identity, self._quarantined_raw = None, None, None
-        self._quarantined_hash, self._marker_warned = None, False
+        self._quarantined_hash, self._warned_in_progress, self._warned_final = None, False, False
         self._remove_seq = workfolders.current_remove_seq(ctx.store)
         self.work = Path(ctx.paths.data_dir) / "work"
         self.work.mkdir(parents=True, exist_ok=True)
@@ -838,16 +903,21 @@ class Enrollment:
             return False
 
     def _persist_marker(self, *, in_progress: bool = False) -> None:
-        if not self._write_marker(best_effort=True) and not self._marker_warned:
-            self._marker_warned = True
-            msg = (
-                f"Could not update temporary Antigravity sign-in folder ({self.home}). "
-                "Free disk space before finishing sign-in."
-                if in_progress else
-                f"Could not update temporary Antigravity sign-in folder ({self.home}). "
-                "Free disk space or close the Antigravity terminal window and delete that folder when done."
-            )
-            self.ctx.engine.notice(msg, "warning")
+        if self._write_marker(best_effort=True):
+            return
+        if in_progress:
+            if self._warned_in_progress:
+                return
+            self._warned_in_progress = True
+            msg = (f"Could not update temporary Antigravity sign-in folder ({self.home}). "
+                   "Free disk space before finishing sign-in.")
+        else:
+            if self._warned_final:
+                return
+            self._warned_final = True
+            msg = (f"Could not update temporary Antigravity sign-in folder ({self.home}). "
+                   "Free disk space or close the Antigravity terminal window and delete that folder when done.")
+        self.ctx.engine.notice(msg, "warning")
 
     def exited(self) -> bool:
         if self._exited:
@@ -918,6 +988,7 @@ class Enrollment:
             except DeckError:
                 raw = None
             if raw is not None and raw != self._quarantined_raw:
+                save_attempted = False
                 try:
                     profile = self.adapter.current()
                     info = self.adapter.identity(profile)
@@ -933,12 +1004,14 @@ class Enrollment:
                                 "The Antigravity sign-in finished for a removed account and was quarantined "
                                 "instead of re-added.", "warning")
                     else:
+                        save_attempted = True
                         self.ctx.accounts.save("antigravity", profile, info, source="login", owner="v2")
                         self.outcome, self.saved_identity = "saved", info["identity"]
                 except Exception:
                     self.ctx.vault.quarantine("antigravity-login", raw)
                     self._quarantined_raw = raw
-                    self._quarantined_hash = digest(raw)
+                    if cancelled or not save_attempted:
+                        self._quarantined_hash = digest(raw)
         if cancelled and self.outcome != "saved":
             self.outcome = "cancelled"
         self._persist_marker()

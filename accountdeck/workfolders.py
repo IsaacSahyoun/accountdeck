@@ -36,12 +36,17 @@ LAUNCH_GRACE = 30.0
 ENROLL_LOCK = threading.Lock()
 _PENDING_LOCK = threading.Lock()
 _PENDING_MARKERS: dict[str, dict] = {}
+_SQLITE_PENDING: set[str] = set()
 _UNSAFE_TOKEN = object()
 _WARNED_UNSAFE: set[str] = set()
 
 
 def _id_hash(identity: str) -> str:
     return digest(identity.encode("utf-8"))
+
+
+def _is_id_hash(key: str) -> bool:
+    return isinstance(key, str) and len(key) == 64 and all(c in "0123456789abcdef" for c in key)
 
 
 def current_remove_seq(store) -> int:
@@ -54,9 +59,12 @@ def record_removed(store, identity: str) -> int:
     an evicted identity while brand-new enrollments stay unaffected."""
     with store.lock:
         seq = current_remove_seq(store) + 1
-        removed = dict(store.setting("antigravity_removed", {}) or {})
+        raw_removed = dict(store.setting("antigravity_removed", {}) or {})
+        removed: dict[str, int] = {}
+        for k, v in raw_removed.items():
+            hk = k if _is_id_hash(k) else _id_hash(str(k))
+            removed[hk] = max(removed.get(hk, 0), int(v or 0))
         floor = int(store.setting("antigravity_removed_floor", 0) or 0)
-        removed.pop(identity, None)
         removed[_id_hash(identity)] = seq
         if len(removed) > 200:
             evicted = sorted(removed, key=removed.get)[:-200]
@@ -91,6 +99,19 @@ def _durable_pending_fields(updates: dict) -> dict:
     return out
 
 
+def _write_pending_sqlite(store, folder_name: str, durable: dict) -> bool:
+    try:
+        with store.lock:
+            all_pending = dict(store.setting("antigravity_pending_markers", {}) or {})
+            entry = dict(all_pending.get(folder_name) or {})
+            entry.update(durable)
+            all_pending[folder_name] = entry
+            store.set_settings({"antigravity_pending_markers": all_pending})
+        return True
+    except Exception:
+        return False
+
+
 def defer_marker(folder: Path, updates: dict, *, store=None) -> bool:
     """Stores pending marker updates in memory and durably in SQLite (hashed identity only) so a failed
     work-folder marker write still survives a crash/restart."""
@@ -99,26 +120,48 @@ def defer_marker(folder: Path, updates: dict, *, store=None) -> bool:
         cur = dict(_PENDING_MARKERS.get(key) or {})
         cur.update({k: v for k, v in updates.items() if v is not None})
         _PENDING_MARKERS[key] = cur
-    if store is None:
-        return False
-    durable = _durable_pending_fields(updates)
+        durable = _durable_pending_fields(cur)
+        if durable:
+            _SQLITE_PENDING.add(key)
     if not durable:
         return True
-    try:
-        with store.lock:
-            all_pending = dict(store.setting("antigravity_pending_markers", {}) or {})
-            entry = dict(all_pending.get(folder.name) or {})
-            entry.update(durable)
-            all_pending[folder.name] = entry
-            store.set_settings({"antigravity_pending_markers": all_pending})
-        return True
-    except Exception:
+    if store is None:
         return False
+    if _write_pending_sqlite(store, folder.name, durable):
+        with _PENDING_LOCK:
+            if _durable_pending_fields(_PENDING_MARKERS.get(key) or {}) == durable:
+                _SQLITE_PENDING.discard(key)
+        return True
+    return False
+
+
+def _retry_pending_sqlite(store) -> None:
+    """Retries deferred SQLite pending-marker writes that failed while the disk was full, without touching
+    marker files or acquiring ENROLL_LOCK."""
+    if store is None:
+        return
+    with _PENDING_LOCK:
+        if not _SQLITE_PENDING:
+            return
+        snapshot = [(k, dict(_PENDING_MARKERS.get(k) or {})) for k in list(_SQLITE_PENDING)]
+    for key, cur in snapshot:
+        durable = _durable_pending_fields(cur)
+        if not durable:
+            with _PENDING_LOCK:
+                if not _durable_pending_fields(_PENDING_MARKERS.get(key) or {}):
+                    _SQLITE_PENDING.discard(key)
+            continue
+        if _write_pending_sqlite(store, Path(key).name, durable):
+            with _PENDING_LOCK:
+                if _durable_pending_fields(_PENDING_MARKERS.get(key) or {}) == durable:
+                    _SQLITE_PENDING.discard(key)
 
 
 def clear_pending_marker(folder: Path, *, store=None) -> None:
+    key = str(folder)
     with _PENDING_LOCK:
-        _PENDING_MARKERS.pop(str(folder), None)
+        _PENDING_MARKERS.pop(key, None)
+        _SQLITE_PENDING.discard(key)
     if store is None:
         return
     try:
@@ -131,7 +174,8 @@ def clear_pending_marker(folder: Path, *, store=None) -> None:
         pass
 
 
-def _read_marker(folder: Path, *, store=None, include_pending: bool = True) -> dict | None:
+def _read_marker(folder: Path, *, store=None, include_pending: bool = True,
+                 pending_db: dict | None = None) -> dict | None:
     marker = folder / TERMINAL_MARKER
     disk = None
     try:
@@ -149,7 +193,11 @@ def _read_marker(folder: Path, *, store=None, include_pending: bool = True) -> d
     if not include_pending:
         return disk
     durable = None
-    if store is not None:
+    if pending_db is not None:
+        stored = pending_db.get(folder.name)
+        if isinstance(stored, dict) and stored:
+            durable = stored
+    elif store is not None:
         try:
             stored = (store.setting("antigravity_pending_markers", {}) or {}).get(folder.name)
             if isinstance(stored, dict) and stored:
@@ -187,6 +235,8 @@ def _terminal_running(engine, folder: Path, marker: dict | None = None) -> bool:
 
 
 def _update_marker_locked(folder: Path, updates: dict, *, if_exists: bool = False) -> bool:
+    if folder.is_symlink() or not folder.is_dir():
+        return False
     marker = _read_marker(folder, include_pending=False)
     if marker is None:
         if if_exists:
@@ -236,8 +286,10 @@ def _flush_pending_marker(folder: Path, *, store=None, nonblocking: bool = False
                 pass
         if not pending:
             return
-        if not folder.exists():
+        if not folder.exists() and not folder.is_symlink():
             clear_pending_marker(folder, store=store)
+        elif folder.is_symlink() or not folder.is_dir():
+            return
         elif _update_marker_locked(folder, pending, if_exists=False):
             clear_pending_marker(folder, store=store)
 
@@ -262,11 +314,15 @@ def _mark_exited(folder: Path, *, nonblocking: bool = False) -> None:
 
 
 def _sweep_folder(engine, work: Path, folder: Path, kind, *, nonblocking: bool = False) -> bool:
+    if folder.is_symlink() or not folder.is_dir():
+        if not nonblocking:
+            diagnostics.log("work.left", "warning")
+        return False
     is_agy_login = folder.name.startswith("agy-login-")
     if is_agy_login and not nonblocking:
         _flush_pending_marker(folder, store=engine.store, nonblocking=False)
     marker = _read_marker(folder, store=engine.store) if is_agy_login else None
-    if folder.is_symlink() or not folder.is_dir() or helper_running(folder) or _terminal_running(engine, folder, marker):
+    if helper_running(folder) or _terminal_running(engine, folder, marker):
         if not nonblocking:
             diagnostics.log("work.left", "warning")
         return False
@@ -294,6 +350,7 @@ def sweep(engine) -> int:
     account, is kept encrypted for review (Vault.quarantine). A folder whose helper or enrollment terminal still
     runs is left for the next start (and watched on ticks for Antigravity), and so is one whose login could not
     be stored."""
+    _retry_pending_sqlite(getattr(engine, "store", None))
     work = Path(engine.paths.data_dir) / "work"
     try:
         folders = sorted(entry for entry in work.iterdir() if entry.name.startswith(tuple(KINDS)))
@@ -314,6 +371,14 @@ def sweep(engine) -> int:
 def sweep_antigravity_logins(engine) -> int:
     """Non-blocking tick-time cleanup for deferred `agy-login-*` folders once their Terminal window exits, so
     plaintext enrollment folders never sit on disk waiting for restart and the tick thread never stalls on a read."""
+    store = getattr(engine, "store", None)
+    _retry_pending_sqlite(store)
+    pending_db = None
+    if store is not None:
+        try:
+            pending_db = dict(store.setting("antigravity_pending_markers", {}) or {})
+        except Exception:
+            pending_db = {}
     work = Path(engine.paths.data_dir) / "work"
     if not ENROLL_LOCK.acquire(blocking=False):
         return 0
@@ -329,7 +394,7 @@ def sweep_antigravity_logins(engine) -> int:
         for folder in folders:
             if active_home is not None and folder == active_home:
                 continue
-            marker = _read_marker(folder, store=engine.store)
+            marker = _read_marker(folder, pending_db=pending_db)
             if marker is None:
                 try:
                     if 0 <= now - folder.stat().st_mtime < LAUNCH_GRACE:
@@ -386,6 +451,14 @@ def _keep(engine, client, path, *, root=None, is_login=False, marker=None, nonbl
         return False
     if raw is None:
         return True
+    eff = None
+    invalid_marker = False
+    if is_login and client == "antigravity":
+        fresh = _read_marker(root, store=engine.store) if root is not None else None
+        invalid_marker = isinstance(fresh, dict) and bool(fresh.get("_invalid"))
+        eff = {**(marker or {}), **(fresh if isinstance(fresh, dict) and not invalid_marker else {})}
+        if eff.get("quarantined_hash") == digest(raw):
+            return True
     try:
         doc = json.loads(raw)
     except ValueError:
@@ -422,16 +495,11 @@ def _keep(engine, client, path, *, root=None, is_login=False, marker=None, nonbl
         finally:
             lock.release()
     if is_login and client == "antigravity" and row is None and isinstance(doc, dict) and WHOLE[client](doc):
-        fresh = _read_marker(root, store=engine.store) if root is not None else None
-        invalid_marker = isinstance(fresh, dict) and bool(fresh.get("_invalid"))
-        eff = {**(marker or {}), **(fresh if isinstance(fresh, dict) and not invalid_marker else {})}
         saved_match = eff.get("outcome") == "saved" and (
             eff.get("saved_identity") == identity
             or (identity and eff.get("saved_identity_hash") == _id_hash(identity))
         )
         if saved_match:
-            return True
-        if eff.get("quarantined_hash") == digest(raw):
             return True
         removed = was_removed(engine.store, identity, int(eff.get("remove_seq") or 0))
         if (not removed_concurrently and not removed and not eff.get("seen_account")
