@@ -473,10 +473,6 @@ class AntigravityCredStore:
                 before_mutate()
             if self._get_keychain() != before or (before is None and self.read_file_raw() is not None):
                 raise DeckError("The outgoing sign-in changed.", "identity")
-        if session_guard is not None:
-            session_guard()
-        if before is None and self.read_file_raw() is not None:
-            raise DeckError("The outgoing sign-in changed.", "identity")
         if check_consent is not None:
             check_consent()
         if mark_write is not None:
@@ -536,7 +532,7 @@ class AntigravityCredStore:
             _verify_file_live()
             if session_guard is not None:
                 session_guard()
-            if self.read_file_raw() != file_before:
+            if (self.use_keychain and self._get_keychain() is not None) or self.read_file_raw() != file_before:
                 raise DeckError("The outgoing sign-in changed.", "identity")
             if check_consent is not None:
                 check_consent()
@@ -549,13 +545,13 @@ class AntigravityCredStore:
               before_rollback=None, check_consent=None, mark_write=None, unmark_write=None,
               preserve_primary=None, preserve_fallback=None) -> None:
         """Writes `doc` as the live sign-in through `tx` (supports DryRun). Preserves exact outgoing primary and
-        fallback snapshots before `tx.save()`, then runs `before_mutate -> live compare -> before_mutate ->
-        live compare -> session_guard -> check_consent` (with `before_replace` running `before_mutate ->
-        Keychain -> file -> session_guard -> file -> consent` after staging + F_FULLFSYNC right before
-        `os.replace`, and `replace=False` create-only on signed-out Keychain switches plus post-add fallback
-        recheck). Because macOS has no cross-resource transaction spanning libproc, Keychain and rename, a
-        session starting or a Keychain write arriving between the final check and the OS mutation call remains
-        an accepted OS boundary."""
+        fallback snapshots before `tx.save()`, then runs two passes of `before_mutate -> live compare` before
+        `check_consent` and the OS write (with `before_replace` running `before_mutate -> Keychain -> file ->
+        session_guard -> Keychain -> file -> consent` right before `os.replace`, `replace=False` create-only on
+        signed-out Keychain switches plus post-add fallback recheck, and `verify` checking for running sessions
+        immediately afterward). Because macOS has no cross-resource transaction spanning libproc, Keychain and
+        rename, a session starting during the fast second Keychain compare or the OS write is caught post-write
+        rather than prevented pre-write."""
         data = json_bytes(doc)
         if len(data) > MAX_TOKEN_BYTES:
             raise DeckError("Antigravity's token file is too large to write safely.", "unsupported")
