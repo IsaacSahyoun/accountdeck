@@ -23,7 +23,7 @@ import uuid
 
 from . import diagnostics, readings, recovery, workfolders
 from .accounts import ROTATING
-from .core import DeckError, atomic_write, digest, is_frozen, json_bytes
+from .core import DeckError, FrozenAccountError, atomic_write, digest, is_frozen, json_bytes
 from .engine import antigravity_consumers
 from .file_switch import FileSwitch, hold_provider_reads, provider_reads_held
 from .platform import facts_mac
@@ -408,12 +408,13 @@ def _check_no_agy_running(ctx) -> None:
 
 
 def _before_recover_replace(ctx, agy, snap_file, expected_kc: str | None) -> None:
-    """Checks processes, Keychain, file boundary, and processes again right before os.replace/unlink so an agy
-    session started during a blocking Keychain lookup is caught before mutating disk."""
+    """Checks processes, Keychain, file boundary, processes, and file boundary again right before
+    os.replace/unlink so neither an agy started during Keychain lookup nor a quick write during ps is lost."""
     _check_no_agy_running(ctx)
     _check_kc_unchanged(agy, expected_kc)
     _verify_file_boundary(agy, snap_file)
     _check_no_agy_running(ctx)
+    _verify_file_boundary(agy, snap_file)
 
 
 def _unlink_best_effort(path: Path) -> bool:
@@ -505,10 +506,13 @@ def _switch_wrote_keychain(tx, snap_kc: str | None, snap_doc) -> bool:
     if isinstance(recorded_after, str) and len(recorded_after) == 64 and digest(snap_kc.encode("utf-8")) == recorded_after:
         return True
     recorded_after_refresh = kc_change.get("after_refresh")
-    live_refresh = (snap_doc.get("token") or {}).get("refresh_token") if isinstance(snap_doc, dict) else None
-    return bool(isinstance(recorded_after_refresh, str) and len(recorded_after_refresh) == 64
-                and isinstance(live_refresh, str) and live_refresh
-                and digest(live_refresh.encode("utf-8")) == recorded_after_refresh)
+    recorded_target = tx.doc.get("target")
+    if not (isinstance(recorded_after_refresh, str) and len(recorded_after_refresh) == 64
+            and is_complete_login(snap_doc)
+            and (not recorded_target or identity_key(snap_doc) == recorded_target)):
+        return False
+    live_refresh = token_section(snap_doc).get("refresh_token")
+    return isinstance(live_refresh, str) and bool(live_refresh) and digest(live_refresh.encode("utf-8")) == recorded_after_refresh
 
 
 def _unrecorded_fallback_outcome(ctx, snap_file: bytes, *, cleared_kc: bool) -> str:
@@ -517,18 +521,18 @@ def _unrecorded_fallback_outcome(ctx, snap_file: bytes, *, cleared_kc: bool) -> 
         if complete:
             return "Antigravity kept your current sign-in."
         ctx.engine.notice(
-            "Antigravity's token file on disk is incomplete or unreadable and was left untouched; "
+            "Antigravity's token file on disk is not a complete OAuth sign-in and was left untouched; "
             "check the active account.", "warning")
-        return "AccountDeck left Antigravity's incomplete token file on disk untouched; check the active account."
+        return "Antigravity left the token file on disk untouched."
     if complete:
         ctx.engine.notice(
-            "AccountDeck removed the sign-in from the interrupted switch. Antigravity now uses the existing "
-            "sign-in on disk; check the active account.", "info")
-        return "AccountDeck removed the interrupted switch sign-in; Antigravity now uses the sign-in on disk."
+            "AccountDeck removed the sign-in from the interrupted switch; Antigravity now uses the existing "
+            "sign-in on disk. Check the active account.", "info")
+        return "Antigravity now uses the sign-in on disk."
     ctx.engine.notice(
-        "AccountDeck removed the sign-in from the interrupted switch and left the incomplete token file on "
-        "disk untouched; check the active account.", "warning")
-    return "AccountDeck removed the interrupted switch sign-in and left the incomplete token file on disk untouched."
+        "AccountDeck removed the sign-in from the interrupted switch and left the non-OAuth or incomplete "
+        "token file on disk untouched; check the active account.", "warning")
+    return "AccountDeck removed the interrupted switch sign-in and left the file on disk untouched."
 
 
 def _signed_out_restore(ctx, tx, agy, recorded_file_before, snap_kc, snap_file) -> str:
@@ -544,8 +548,7 @@ def _signed_out_restore(ctx, tx, agy, recorded_file_before, snap_kc, snap_file) 
                 "Antigravity is signed in as the target account with different credentials than the interrupted "
                 "switch recorded; AccountDeck preserved and kept it. Sign out or switch in Antigravity if you wanted "
                 "it signed out.", "warning")
-            return ("Antigravity kept the target sign-in because AccountDeck could not confirm the switch wrote "
-                    "it; check the active account.")
+            return "Antigravity kept the target sign-in."
         ctx.engine.notice(
             "Antigravity's current sign-in differs from the interrupted switch and was kept.", "info")
         return "Antigravity kept your current sign-in."
@@ -557,6 +560,7 @@ def _signed_out_restore(ctx, tx, agy, recorded_file_before, snap_kc, snap_file) 
     if snap_kc is not None:
         _check_no_agy_running(ctx)
         agy.store.clear_keychain()
+        _check_no_agy_running(ctx)
     restored_file = False
     if recorded_file_before is not None:
         if has_identity_conflict(_parse_store_doc("file", recorded_file_before)):
@@ -630,6 +634,7 @@ def _restore_target(ctx, tx, agy, use_kc, before_raw, before_doc, recorded_file_
                 if kc_val != snap_kc:
                     _check_no_agy_running(ctx)
                     agy.store.write_keychain_raw(kc_val, replace=(snap_kc is not None))
+                    _check_no_agy_running(ctx)
                 _reconcile_keychain_fallback(ctx, agy, recorded_file_before, snap_file,
                                              outgoing=outgoing, spent=spent, expected_kc=kc_val)
                 _check_kc_unchanged(agy, kc_val)
@@ -640,6 +645,7 @@ def _restore_target(ctx, tx, agy, use_kc, before_raw, before_doc, recorded_file_
             if agy.store.use_keychain and snap_kc is not None:
                 _check_no_agy_running(ctx)
                 agy.store.clear_keychain()
+                _check_no_agy_running(ctx)
             _verify_file_boundary(agy, snap_file)
             if file_payload is not None:
                 atomic_write(agy.token_path, file_payload,
@@ -905,7 +911,8 @@ class Enrollment:
     def __init__(self, ctx):
         self.ctx, self.process, self.closed, self._exited = ctx, None, False, False
         self.outcome, self.saved_identity, self._quarantined_raw = None, None, None
-        self._quarantined_hash, self._warned_in_progress, self._warned_final = None, False, False
+        self._quarantined_hash, self._retry_hash = None, None
+        self._warned_in_progress, self._warned_final = False, False
         self._remove_seq = workfolders.current_remove_seq(ctx.store)
         self.work = Path(ctx.paths.data_dir) / "work"
         self.work.mkdir(parents=True, exist_ok=True)
@@ -954,6 +961,8 @@ class Enrollment:
             payload["saved_identity"] = self.saved_identity
         if self._quarantined_hash:
             payload["quarantined_hash"] = self._quarantined_hash
+        if self._retry_hash:
+            payload["retry_hash"] = self._retry_hash
         if exited or self._exited:
             payload["exited"] = True
         return payload
@@ -1026,7 +1035,8 @@ class Enrollment:
     def _cleanup_home(self, *, keep: bool = True) -> bool:
         if keep:
             marker = {"outcome": self.outcome, "saved_identity": self.saved_identity,
-                      "remove_seq": self._remove_seq, "quarantined_hash": self._quarantined_hash}
+                      "remove_seq": self._remove_seq, "quarantined_hash": self._quarantined_hash,
+                      "retry_hash": self._retry_hash}
             handled = workfolders._keep(self.ctx.engine, "antigravity", self.adapter.token_path,
                                         root=self.home, is_login=True, marker=marker)
             if not handled:
@@ -1034,6 +1044,58 @@ class Enrollment:
         facts_mac.remove_work_directory(self.home, self.work)
         workfolders.clear_pending_marker(self.home, store=self.ctx.store)
         return True
+
+    def _save_on_close(self) -> bool:
+        try:
+            raw = read_regular_bytes(self.adapter.token_path, self.home, check_parents=True)
+        except DeckError:
+            return False
+        if raw is None or raw == self._quarantined_raw:
+            return False
+        save_attempted = False
+        try:
+            profile = self.adapter.current()
+            info = self.adapter.identity(profile)
+            disk = workfolders._read_marker(self.home, store=self.ctx.store)
+            was_rm = workfolders.was_removed(self.ctx.store, info["identity"], self._remove_seq)
+            skip_save = was_rm or (isinstance(disk, dict) and disk.get("outcome") == "cancelled")
+            if skip_save:
+                self.ctx.vault.quarantine("antigravity-login", raw)
+                self._quarantined_raw = raw
+                self._quarantined_hash = digest(raw)
+                if was_rm:
+                    self.ctx.engine.notice(
+                        "The Antigravity sign-in finished for a removed account and was quarantined "
+                        "instead of re-added.", "warning")
+                return False
+            save_attempted = True
+            self.ctx.accounts.save("antigravity", profile, info, source="login", owner="v2")
+            self.outcome, self.saved_identity = "saved", info["identity"]
+            return False
+        except FrozenAccountError:
+            try:
+                self.ctx.vault.quarantine("antigravity-login", raw)
+            except Exception:
+                pass
+            self._quarantined_raw = raw
+            self._quarantined_hash = digest(raw)
+            return False
+        except Exception:
+            if not save_attempted:
+                self.ctx.vault.quarantine("antigravity-login", raw)
+                self._quarantined_raw = raw
+                self._quarantined_hash = digest(raw)
+                return False
+            try:
+                self.ctx.vault.quarantine("antigravity-login", raw)
+                self._quarantined_raw = raw
+            except Exception:
+                pass
+            self._retry_hash = digest(raw)
+            self.ctx.engine.notice(
+                "Your finished Antigravity sign-in could not be saved yet; "
+                "AccountDeck will retry automatically.", "warning")
+            return True
 
     def close(self, *, cancelled: bool = False) -> bool:
         """Stops a child helper if possible, saves/quarantines any token, and deletes `self.home` ONLY once
@@ -1057,43 +1119,8 @@ class Enrollment:
                     proc.stdout.close()
                 except (OSError, ValueError):
                     pass
-        save_failed = False
-        if self.outcome != "saved":
-            try:
-                raw = read_regular_bytes(self.adapter.token_path, self.home, check_parents=True)
-            except DeckError:
-                raw = None
-            if raw is not None and raw != self._quarantined_raw:
-                save_attempted = False
-                try:
-                    profile = self.adapter.current()
-                    info = self.adapter.identity(profile)
-                    disk = workfolders._read_marker(self.home, store=self.ctx.store)
-                    was_rm = workfolders.was_removed(self.ctx.store, info["identity"], self._remove_seq)
-                    skip_save = was_rm or (isinstance(disk, dict) and disk.get("outcome") == "cancelled")
-                    if skip_save:
-                        self.ctx.vault.quarantine("antigravity-login", raw)
-                        self._quarantined_raw = raw
-                        self._quarantined_hash = digest(raw)
-                        if was_rm:
-                            self.ctx.engine.notice(
-                                "The Antigravity sign-in finished for a removed account and was quarantined "
-                                "instead of re-added.", "warning")
-                    else:
-                        save_attempted = True
-                        self.ctx.accounts.save("antigravity", profile, info, source="login", owner="v2")
-                        self.outcome, self.saved_identity = "saved", info["identity"]
-                except Exception:
-                    self.ctx.vault.quarantine("antigravity-login", raw)
-                    self._quarantined_raw = raw
-                    if not save_attempted:
-                        self._quarantined_hash = digest(raw)
-                    else:
-                        save_failed = True
-                        self.ctx.engine.notice(
-                            "Your finished Antigravity sign-in could not be saved yet; "
-                            "AccountDeck will retry automatically.", "warning")
-        if cancelled and not save_failed and self.outcome != "saved":
+        save_failed = self._save_on_close() if self.outcome != "saved" else False
+        if cancelled and self.outcome != "saved":
             self.outcome = "cancelled"
         self._persist_marker()
         self.closed = True

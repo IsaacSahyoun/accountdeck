@@ -424,18 +424,23 @@ class AntigravityCredStore:
                 preserved = True
             raise
         finally:
-            can_delete = self._get_keychain() == text
-            if can_delete and rollback_guard is not None:
-                try:
-                    rollback_guard()
-                except DeckError:
-                    can_delete = False
+            can_delete = True
+            for _ in range(2):
+                if can_delete and rollback_guard is not None:
+                    try:
+                        rollback_guard()
+                    except DeckError:
+                        can_delete = False
+                if can_delete:
+                    can_delete = self._get_keychain() == text
             if can_delete:
                 try:
                     keychain.delete(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, keychain=self.keychain)
+                    if rollback_guard is not None:
+                        rollback_guard()
                     if preserved and unmark_write is not None:
                         unmark_write()
-                except keychain.KeychainError:
+                except (DeckError, keychain.KeychainError):
                     pass
         raise DeckError("The outgoing sign-in changed.", "identity")
 
@@ -443,6 +448,7 @@ class AntigravityCredStore:
                         before_mutate, check_consent, mark_write, unmark_write,
                         preserve_primary, preserve_fallback,
                         *, after_refresh: str | None = None, before_rollback=None) -> None:
+        session_guard = before_rollback if before_rollback is not None else before_mutate
         if before_mutate is not None:
             before_mutate()
         if before is not None and preserve_primary is not None:
@@ -467,6 +473,10 @@ class AntigravityCredStore:
                 before_mutate()
             if self._get_keychain() != before or (before is None and self.read_file_raw() is not None):
                 raise DeckError("The outgoing sign-in changed.", "identity")
+        if session_guard is not None:
+            session_guard()
+        if before is None and self.read_file_raw() is not None:
+            raise DeckError("The outgoing sign-in changed.", "identity")
         if check_consent is not None:
             check_consent()
         if mark_write is not None:
@@ -483,10 +493,11 @@ class AntigravityCredStore:
         if before is None:
             late_file = self.read_file_raw()
             if late_file is not None:
-                guard = before_rollback if before_rollback is not None else before_mutate
-                self._abort_late_fallback(text, late_file, preserve_fallback, guard, unmark_write)
+                self._abort_late_fallback(text, late_file, preserve_fallback, session_guard, unmark_write)
         if file_before is not None:
             try:
+                if session_guard is not None:
+                    session_guard()
                 current_file = self.read_file_raw()
                 if current_file == file_before:
                     self.token_path.unlink(missing_ok=True)
@@ -496,7 +507,9 @@ class AntigravityCredStore:
                 diagnostics.log("antigravity.stale_file_unlink_failed", "warning", detail=str(exc))
 
     def _write_file(self, tx, data: bytes, file_before: bytes | None,
-                    before_mutate, check_consent, mark_write, preserve_primary) -> None:
+                    before_mutate, check_consent, mark_write, preserve_primary,
+                    *, before_rollback=None) -> None:
+        session_guard = before_rollback if before_rollback is not None else before_mutate
         if before_mutate is not None:
             before_mutate()
         if file_before is not None and preserve_primary is not None:
@@ -521,6 +534,10 @@ class AntigravityCredStore:
 
         def _before_replace() -> None:
             _verify_file_live()
+            if session_guard is not None:
+                session_guard()
+            if self.read_file_raw() != file_before:
+                raise DeckError("The outgoing sign-in changed.", "identity")
             if check_consent is not None:
                 check_consent()
             if mark_write is not None:
@@ -533,11 +550,12 @@ class AntigravityCredStore:
               preserve_primary=None, preserve_fallback=None) -> None:
         """Writes `doc` as the live sign-in through `tx` (supports DryRun). Preserves exact outgoing primary and
         fallback snapshots before `tx.save()`, then runs `before_mutate -> live compare -> before_mutate ->
-        live compare -> check_consent` (with `before_replace` running `before_mutate -> Keychain -> file ->
-        consent` after staging + F_FULLFSYNC right before `os.replace`, and `replace=False` create-only on
-        signed-out Keychain switches plus post-add fallback recheck). Because macOS has no cross-resource
-        transaction spanning libproc, Keychain and rename, a session starting or a Keychain write arriving
-        between the final check and the OS mutation call remains an accepted OS boundary."""
+        live compare -> session_guard -> check_consent` (with `before_replace` running `before_mutate ->
+        Keychain -> file -> session_guard -> file -> consent` after staging + F_FULLFSYNC right before
+        `os.replace`, and `replace=False` create-only on signed-out Keychain switches plus post-add fallback
+        recheck). Because macOS has no cross-resource transaction spanning libproc, Keychain and rename, a
+        session starting or a Keychain write arriving between the final check and the OS mutation call remains
+        an accepted OS boundary."""
         data = json_bytes(doc)
         if len(data) > MAX_TOKEN_BYTES:
             raise DeckError("Antigravity's token file is too large to write safely.", "unsupported")
@@ -551,7 +569,8 @@ class AntigravityCredStore:
             file_before = self.read_file_raw()
             if before is None and file_before is not None:
                 self._check_expected("file", file_before, expected_outgoing)
-                self._write_file(tx, data, file_before, before_mutate, check_consent, mark_write, preserve_primary)
+                self._write_file(tx, data, file_before, before_mutate, check_consent, mark_write,
+                                 preserve_primary, before_rollback=before_rollback)
                 return
             self._check_expected("keychain", before, expected_outgoing)
             text = encode_keyring(doc)
@@ -564,7 +583,8 @@ class AntigravityCredStore:
             return
         file_before = self.read_file_raw()
         self._check_expected("file", file_before, expected_outgoing)
-        self._write_file(tx, data, file_before, before_mutate, check_consent, mark_write, preserve_primary)
+        self._write_file(tx, data, file_before, before_mutate, check_consent, mark_write,
+                         preserve_primary, before_rollback=before_rollback)
 
     def clear_keychain(self) -> None:
         if not self.use_keychain:

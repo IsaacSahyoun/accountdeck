@@ -444,7 +444,7 @@ class Engine:
         if self.runner.quiet:      # also during another client's wait: auto-switch acts then, on who is signed in now
             phase("sense", self.sense_active)
         if self.owns_login:
-            phase("agy_markers", workfolders.retry_pending_sqlite, self.store)
+            phase("agy_markers", workfolders.retry_pending_sqlite, self.store, nonblocking=True)
         if not self.runner.busy:
             # A stuck enrollment must not stop every account's reads.
             phase("enrollment", self.cli.poll_enrollment, event="cli.enrollment_failed")
