@@ -135,26 +135,36 @@ def defer_marker(folder: Path, updates: dict, *, store=None) -> bool:
     return False
 
 
-def _retry_pending_sqlite(store) -> None:
+def retry_pending_sqlite(store) -> None:
     """Retries deferred SQLite pending-marker writes that failed while the disk was full, without touching
-    marker files or acquiring ENROLL_LOCK."""
+    marker files or acquiring ENROLL_LOCK. Validates pending state inside `store.lock` so a concurrent
+    `clear_pending_marker` can never be undone."""
     if store is None:
         return
     with _PENDING_LOCK:
         if not _SQLITE_PENDING:
             return
-        snapshot = [(k, dict(_PENDING_MARKERS.get(k) or {})) for k in list(_SQLITE_PENDING)]
-    for key, cur in snapshot:
-        durable = _durable_pending_fields(cur)
-        if not durable:
-            with _PENDING_LOCK:
-                if not _durable_pending_fields(_PENDING_MARKERS.get(key) or {}):
-                    _SQLITE_PENDING.discard(key)
+        keys = list(_SQLITE_PENDING)
+    for key in keys:
+        try:
+            with store.lock:
+                with _PENDING_LOCK:
+                    if key not in _SQLITE_PENDING:
+                        continue
+                    durable = _durable_pending_fields(_PENDING_MARKERS.get(key) or {})
+                    if not durable or Path(key).is_symlink() or not Path(key).is_dir():
+                        _SQLITE_PENDING.discard(key)
+                        continue
+                all_pending = dict(store.setting("antigravity_pending_markers", {}) or {})
+                entry = dict(all_pending.get(Path(key).name) or {})
+                entry.update(durable)
+                all_pending[Path(key).name] = entry
+                store.set_settings({"antigravity_pending_markers": all_pending})
+                with _PENDING_LOCK:
+                    if _durable_pending_fields(_PENDING_MARKERS.get(key) or {}) == durable:
+                        _SQLITE_PENDING.discard(key)
+        except Exception:
             continue
-        if _write_pending_sqlite(store, Path(key).name, durable):
-            with _PENDING_LOCK:
-                if _durable_pending_fields(_PENDING_MARKERS.get(key) or {}) == durable:
-                    _SQLITE_PENDING.discard(key)
 
 
 def clear_pending_marker(folder: Path, *, store=None) -> None:
@@ -350,7 +360,7 @@ def sweep(engine) -> int:
     account, is kept encrypted for review (Vault.quarantine). A folder whose helper or enrollment terminal still
     runs is left for the next start (and watched on ticks for Antigravity), and so is one whose login could not
     be stored."""
-    _retry_pending_sqlite(getattr(engine, "store", None))
+    retry_pending_sqlite(getattr(engine, "store", None))
     work = Path(engine.paths.data_dir) / "work"
     try:
         folders = sorted(entry for entry in work.iterdir() if entry.name.startswith(tuple(KINDS)))
@@ -372,14 +382,20 @@ def sweep_antigravity_logins(engine) -> int:
     """Non-blocking tick-time cleanup for deferred `agy-login-*` folders once their Terminal window exits, so
     plaintext enrollment folders never sit on disk waiting for restart and the tick thread never stalls on a read."""
     store = getattr(engine, "store", None)
-    _retry_pending_sqlite(store)
+    retry_pending_sqlite(store)
+    work = Path(engine.paths.data_dir) / "work"
+    try:
+        has_folders = any(entry.name.startswith("agy-login-") for entry in work.iterdir())
+    except FileNotFoundError:
+        return 0
+    if not has_folders or ENROLL_LOCK.locked():
+        return 0
     pending_db = None
     if store is not None:
         try:
             pending_db = dict(store.setting("antigravity_pending_markers", {}) or {})
         except Exception:
             pending_db = {}
-    work = Path(engine.paths.data_dir) / "work"
     if not ENROLL_LOCK.acquire(blocking=False):
         return 0
     try:

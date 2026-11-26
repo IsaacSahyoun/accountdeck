@@ -443,6 +443,8 @@ class Engine:
         phase("observe", self._observe, fresh=True)
         if self.runner.quiet:      # also during another client's wait: auto-switch acts then, on who is signed in now
             phase("sense", self.sense_active)
+        if self.owns_login:
+            phase("agy_markers", workfolders.retry_pending_sqlite, self.store)
         if not self.runner.busy:
             # A stuck enrollment must not stop every account's reads.
             phase("enrollment", self.cli.poll_enrollment, event="cli.enrollment_failed")
@@ -1114,6 +1116,11 @@ class Engine:
                 close()
             except Exception as exc:
                 diagnostics.log_exception("engine.closer_failed", exc)
+        if self.owns_login:
+            try:
+                workfolders.retry_pending_sqlite(self.store)
+            except Exception as exc:
+                diagnostics.log_exception("engine.stop_marker_retry_failed", exc)
         self.store.close()
 
 

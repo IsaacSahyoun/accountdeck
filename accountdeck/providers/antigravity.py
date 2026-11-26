@@ -465,10 +465,16 @@ class AntigravityCredStore:
                         preserved = True
                     raise
                 finally:
-                    if preserved and self._get_keychain() == text:
+                    can_delete = True
+                    if before_mutate is not None:
+                        try:
+                            before_mutate()
+                        except DeckError:
+                            can_delete = False
+                    if can_delete and self._get_keychain() == text:
                         try:
                             keychain.delete(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, keychain=self.keychain)
-                            if unmark_write is not None:
+                            if preserved and unmark_write is not None:
                                 unmark_write()
                         except keychain.KeychainError:
                             pass
