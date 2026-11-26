@@ -662,6 +662,32 @@ class ReviewFindingsTest(EngineCase):
         self.assertEqual(engine.snapshot()["report"]["outcome"], "failed")
         self.assertEqual(identity_key(read_json(self.auth)), "main@example.test")
 
+    def test_expired_consent_after_hold_reads_aborts_without_switching(self):
+        from accountdeck import switch_muse
+        engine = self.make()
+        engine.tick()
+        self.act("capture")
+        key, _side = self.save_side()
+        plan = self.plan("switch", key)
+        orig_hold = switch_muse.hold_reads
+        real_time = time.time
+        expired = [False]
+
+        def expire_during_hold(ctx, stack):
+            held = orig_hold(ctx, stack)
+            expired[0] = True
+            return held
+
+        with mock.patch.object(switch_muse, "hold_reads", expire_during_hold), \
+             mock.patch.object(time, "time",
+                               lambda: real_time() + engine.timings.consent_ttl + 60.0 if expired[0] else real_time()):
+            engine.action("switch", {"provider": "muse", "plan_id": plan["plan_id"], "id": key, "consent": "now"})
+            self.assertTrue(engine.runner.wait(30))
+        self.assertTrue(expired[0])
+        self.assertEqual(engine.snapshot()["report"]["outcome"], "failed")
+        self.assertEqual(engine.snapshot()["report"]["error"]["code"], "stale_plan")
+        self.assertEqual(identity_key(read_json(self.auth)), "main@example.test")
+
     def test_signed_out_or_tokenless_muse_still_switches_with_a_warning(self):
         engine = self.make()
         key, _side = self.save_side()

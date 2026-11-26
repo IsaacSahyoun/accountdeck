@@ -11,8 +11,8 @@ import threading
 import time
 
 from . import diagnostics
-from .accounts import GUARDS
-from .core import DeckError, is_frozen
+from .accounts import BUSY_ACCOUNT, GUARDS
+from .core import DeckError, atomic_write, is_frozen, json_bytes
 from .platform import facts_mac
 from .procs import helper_running
 from .providers import antigravity, codex, muse
@@ -34,6 +34,7 @@ WHOLE = {"codex": lambda doc: codex.fingerprint(doc) is not None,
 TERMINAL_MARKER = ".terminal-login.json"
 LAUNCH_GRACE = 30.0
 ENROLL_LOCK = threading.Lock()
+_UNSAFE_TOKEN = object()
 
 
 def _read_marker(folder: Path) -> dict | None:
@@ -58,6 +59,8 @@ def _terminal_running(engine, folder: Path, marker: dict | None = None) -> bool:
         return False
     if marker.get("_invalid"):
         return True
+    if marker.get("exited") is True:
+        return False
     if marker.get("pidfile"):
         try:
             return not engine.procs.cli_enrollment_exited(marker)
@@ -72,6 +75,15 @@ def _terminal_running(engine, folder: Path, marker: dict | None = None) -> bool:
         return True
 
 
+def _mark_exited(folder: Path, marker: dict | None) -> None:
+    if not isinstance(marker, dict) or marker.get("_invalid") or marker.get("exited") is True:
+        return
+    try:
+        atomic_write(folder / TERMINAL_MARKER, json_bytes({**marker, "exited": True}))
+    except OSError:
+        pass
+
+
 def _sweep_folder(engine, work: Path, folder: Path, kind, *, nonblocking: bool = False) -> bool:
     is_agy_login = folder.name.startswith("agy-login-")
     marker = _read_marker(folder) if is_agy_login else None
@@ -84,6 +96,8 @@ def _sweep_folder(engine, work: Path, folder: Path, kind, *, nonblocking: bool =
             handled = _keep(engine, kind[0], folder / kind[1], root=folder, is_login=is_agy_login,
                             marker=marker, nonblocking=nonblocking)
             if not handled:
+                if is_agy_login:
+                    _mark_exited(folder, marker)
                 return False
         facts_mac.remove_work_directory(folder, work)
         return True
@@ -148,14 +162,14 @@ def sweep_antigravity_logins(engine) -> int:
     return removed
 
 
-def _read_login_bytes(client, path: Path, root: Path | None) -> bytes | None:
+def _read_login_bytes(client, path: Path, root: Path | None) -> bytes | None | object:
     if client == "antigravity" and root is not None:
         try:
             return antigravity.read_regular_bytes(path, root, check_parents=True)
         except DeckError as exc:
             if exc.code == "safety":
                 diagnostics.log("work.unsafe_token_skipped", "warning", provider=client)
-                return None
+                return _UNSAFE_TOKEN
             raise
     try:
         return path.read_bytes()
@@ -165,8 +179,11 @@ def _read_login_bytes(client, path: Path, root: Path | None) -> bytes | None:
 
 def _keep(engine, client, path, *, root=None, is_login=False, marker=None, nonblocking=False) -> bool:
     """Stores the login at `path` when it is worth keeping. Returns False if `nonblocking` and the account's
-    lock is currently held by a usage read (caller leaves the folder for the next tick). Raises on I/O or vault error."""
+    lock is currently held by a usage read, or if a safety check refused to read the file (caller leaves the
+    folder intact). Raises on I/O or vault error."""
     raw = _read_login_bytes(client, path, root)
+    if raw is _UNSAFE_TOKEN:
+        return False
     if raw is None:
         return True
     try:
@@ -182,22 +199,26 @@ def _keep(engine, client, path, *, root=None, is_login=False, marker=None, nonbl
         if not WHOLE[client](doc):
             return True
         key = row["id"]
-        if nonblocking:
-            lock = engine.accounts.lock_for(key)
-            if not lock.acquire(blocking=False):
+        lock = engine.accounts.lock_for(key)
+        acquired = lock.acquire(blocking=False) if nonblocking else lock.acquire(timeout=engine.accounts.lock_wait)
+        if not acquired:
+            if nonblocking:
                 return False
-            try:
+            raise DeckError(BUSY_ACCOUNT, "busy")
+        try:
+            row = engine.store.account(key)
+            if row is not None and not is_frozen(row):
                 if _offer(engine, client, key, doc) == "accepted":
-                    diagnostics.log("work.login_saved", "warning", provider=client, account=diagnostics.account_ref(key))
+                    diagnostics.log("work.login_saved", "warning", provider=client,
+                                    account=diagnostics.account_ref(key))
                     return True
-            finally:
-                lock.release()
-        else:
-            with engine.accounts._locked(key):
-                if _offer(engine, client, key, doc) == "accepted":
-                    diagnostics.log("work.login_saved", "warning", provider=client, account=diagnostics.account_ref(key))
-                    return True
-    elif is_login and client == "antigravity" and row is None and isinstance(doc, dict) and WHOLE[client](doc):
+                engine.vault.quarantine(key, raw)
+                diagnostics.log("work.kept_for_review", "warning", provider=client)
+                return True
+            key = client + "-leftover" if row is None else key
+        finally:
+            lock.release()
+    if is_login and client == "antigravity" and row is None and isinstance(doc, dict) and WHOLE[client](doc):
         if outcome == "saved" and saved_identity == identity:
             return True
         if outcome != "cancelled":
