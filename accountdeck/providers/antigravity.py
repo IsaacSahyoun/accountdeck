@@ -412,33 +412,61 @@ class AntigravityCredStore:
         except DeckError:
             return False
 
+    def _abort_late_fallback(self, text: str, late_file: bytes, preserve_fallback, rollback_guard,
+                             unmark_write) -> None:
+        preserved = False
+        try:
+            if preserve_fallback is not None:
+                preserve_fallback(late_file, primary_raw=None)
+            preserved = True
+        except DeckError as exc:
+            if exc.code == "identity":
+                preserved = True
+            raise
+        finally:
+            can_delete = self._get_keychain() == text
+            if can_delete and rollback_guard is not None:
+                try:
+                    rollback_guard()
+                except DeckError:
+                    can_delete = False
+            if can_delete:
+                try:
+                    keychain.delete(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, keychain=self.keychain)
+                    if preserved and unmark_write is not None:
+                        unmark_write()
+                except keychain.KeychainError:
+                    pass
+        raise DeckError("The outgoing sign-in changed.", "identity")
+
     def _write_keychain(self, tx, text: str, before: str | None, file_before: bytes | None,
                         before_mutate, check_consent, mark_write, unmark_write,
-                        preserve_primary, preserve_fallback) -> None:
+                        preserve_primary, preserve_fallback,
+                        *, after_refresh: str | None = None, before_rollback=None) -> None:
         if before_mutate is not None:
             before_mutate()
         if before is not None and preserve_primary is not None:
             preserve_primary("keychain", before)
         if file_before is not None and preserve_fallback is not None:
             preserve_fallback(file_before, primary_raw=before)
-        tx.doc.setdefault("keychain_changes", []).append({
+        kc_entry = {
             "service": KEYCHAIN_SERVICE, "account": KEYCHAIN_ACCOUNT,
             "before": before, "after": digest(text.encode("ascii")),
-        })
+        }
+        if after_refresh:
+            kc_entry["after_refresh"] = after_refresh
+        tx.doc.setdefault("keychain_changes", []).append(kc_entry)
         if file_before is not None:
             path = tx.check(self.check_token_path())
             tx.doc.setdefault("changes", []).append({
                 "path": str(path), "before": base64.b64encode(file_before).decode("ascii"), "after": None,
             })
         tx.save()
-        if before_mutate is not None:
-            before_mutate()
-        if self._get_keychain() != before or (before is None and self.read_file_raw() is not None):
-            raise DeckError("The outgoing sign-in changed.", "identity")
-        if before_mutate is not None:
-            before_mutate()
-        if self._get_keychain() != before or (before is None and self.read_file_raw() is not None):
-            raise DeckError("The outgoing sign-in changed.", "identity")
+        for _ in range(2):
+            if before_mutate is not None:
+                before_mutate()
+            if self._get_keychain() != before or (before is None and self.read_file_raw() is not None):
+                raise DeckError("The outgoing sign-in changed.", "identity")
         if check_consent is not None:
             check_consent()
         if mark_write is not None:
@@ -455,30 +483,8 @@ class AntigravityCredStore:
         if before is None:
             late_file = self.read_file_raw()
             if late_file is not None:
-                preserved = False
-                try:
-                    if preserve_fallback is not None:
-                        preserve_fallback(late_file, primary_raw=None)
-                    preserved = True
-                except DeckError as exc:
-                    if exc.code == "identity":
-                        preserved = True
-                    raise
-                finally:
-                    can_delete = True
-                    if before_mutate is not None:
-                        try:
-                            before_mutate()
-                        except DeckError:
-                            can_delete = False
-                    if can_delete and self._get_keychain() == text:
-                        try:
-                            keychain.delete(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, keychain=self.keychain)
-                            if preserved and unmark_write is not None:
-                                unmark_write()
-                        except keychain.KeychainError:
-                            pass
-                raise DeckError("The outgoing sign-in changed.", "identity")
+                guard = before_rollback if before_rollback is not None else before_mutate
+                self._abort_late_fallback(text, late_file, preserve_fallback, guard, unmark_write)
         if file_before is not None:
             try:
                 current_file = self.read_file_raw()
@@ -523,7 +529,7 @@ class AntigravityCredStore:
         atomic_write(path, data, before_replace=_before_replace)
 
     def write(self, tx, doc: dict, *, expected_outgoing=_UNSET, before_mutate=None,
-              check_consent=None, mark_write=None, unmark_write=None,
+              before_rollback=None, check_consent=None, mark_write=None, unmark_write=None,
               preserve_primary=None, preserve_fallback=None) -> None:
         """Writes `doc` as the live sign-in through `tx` (supports DryRun). Preserves exact outgoing primary and
         fallback snapshots before `tx.save()`, then runs `before_mutate -> live compare -> before_mutate ->
@@ -550,8 +556,11 @@ class AntigravityCredStore:
             self._check_expected("keychain", before, expected_outgoing)
             text = encode_keyring(doc)
             self._check_keychain_pair(before, text)
+            refresh = (doc.get("token") or {}).get("refresh_token") if isinstance(doc, dict) else None
+            after_refresh = digest(refresh.encode("utf-8")) if isinstance(refresh, str) and refresh else None
             self._write_keychain(tx, text, before, file_before, before_mutate, check_consent, mark_write,
-                                 unmark_write, preserve_primary, preserve_fallback)
+                                 unmark_write, preserve_primary, preserve_fallback,
+                                 after_refresh=after_refresh, before_rollback=before_rollback)
             return
         file_before = self.read_file_raw()
         self._check_expected("file", file_before, expected_outgoing)
@@ -710,13 +719,14 @@ class Antigravity:
             raise DeckError(INCOMPLETE_MESSAGE, "login_needed")
         return doc
 
-    def restore(self, profile, tx, *, expected_outgoing=_UNSET, before_mutate=None, check_consent=None,
-                mark_write=None, unmark_write=None, preserve_primary=None, preserve_fallback=None) -> None:
+    def restore(self, profile, tx, *, expected_outgoing=_UNSET, before_mutate=None, before_rollback=None,
+                check_consent=None, mark_write=None, unmark_write=None, preserve_primary=None,
+                preserve_fallback=None) -> None:
         if not is_complete_login(profile):
             raise DeckError("The saved Antigravity sign-in is incomplete.", "identity")
         self.store.write(tx, profile, expected_outgoing=expected_outgoing,
-                         before_mutate=before_mutate, check_consent=check_consent,
-                         mark_write=mark_write, unmark_write=unmark_write,
+                         before_mutate=before_mutate, before_rollback=before_rollback,
+                         check_consent=check_consent, mark_write=mark_write, unmark_write=unmark_write,
                          preserve_primary=preserve_primary, preserve_fallback=preserve_fallback)
 
     def _run_usage(self, home: Path, *, isolated: bool) -> dict:

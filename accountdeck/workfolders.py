@@ -381,8 +381,6 @@ def sweep(engine) -> int:
 def sweep_antigravity_logins(engine) -> int:
     """Non-blocking tick-time cleanup for deferred `agy-login-*` folders once their Terminal window exits, so
     plaintext enrollment folders never sit on disk waiting for restart and the tick thread never stalls on a read."""
-    store = getattr(engine, "store", None)
-    retry_pending_sqlite(store)
     work = Path(engine.paths.data_dir) / "work"
     try:
         has_folders = any(entry.name.startswith("agy-login-") for entry in work.iterdir())
@@ -390,6 +388,8 @@ def sweep_antigravity_logins(engine) -> int:
         return 0
     if not has_folders or ENROLL_LOCK.locked():
         return 0
+    store = getattr(engine, "store", None)
+    retry_pending_sqlite(store)
     pending_db = None
     if store is not None:
         try:
