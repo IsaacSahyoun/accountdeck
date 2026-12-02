@@ -1,14 +1,15 @@
 # AccountDeck 2 for Mac
 
-AccountDeck 2 keeps Claude Code, Codex and Muse Code usage, reset times, and saved logins in one local dashboard.
+AccountDeck 2 keeps Claude Code, Codex, Muse Code and Antigravity usage, reset times, and saved logins in one local dashboard.
 It lives in your menu bar. Use it with your own accounts on your own Mac user account.
 
 ## Requirements
 
 - An Apple silicon Mac (M1 or newer), with macOS Sonoma 14 or newer.
 - Internet access for the first install and for sign-in and usage checks.
-- Claude Code, Codex, or Muse Code. Use whichever you have; you do not need all three.
-  Install and sign in to each client you want to manage. Codex needs its command-line tool.
+- Claude Code, Codex, Muse Code, or Antigravity. Use whichever you have; you do not need all four.
+  Install and sign in to each client you want to manage. Codex needs its command-line tool,
+  and Antigravity needs its own, `agy`.
 
 The installer downloads a pinned Python runtime and its libraries. You do not need Python,
 Homebrew, Node, developer tools, or an administrator password. Intel Macs are not supported.
@@ -32,14 +33,16 @@ Or choose **Add Account**. A separate Terminal window opens for sign-in. Close t
 when sign-in is finished; only then is the account saved. A private browser window helps you
 choose a different account. Repeat to save more accounts.
 
-**Codex and Muse Code:** Their sections show the current login when it can be read.
+**Codex, Muse Code and Antigravity:** Their sections show the current login when it can be read.
 Choose **Save Current Account** to keep it, or **Add Account** for another login.
 Codex adds accounts in a separate folder.
 Codex and Muse must keep their login in a file; see Help below.
+Antigravity needs no such change. Its **Add Account** opens a Terminal window. Sign in with
+Google there, then choose **Save Sign-In**.
 If a client is not installed, leave its section alone.
 
 **Switch:** Choose **Switch…** beside a saved account and review the plan. Claude Code terminals
-follow the new login on their next message. Codex and Muse switches wait for their sessions to close.
+follow the new login on their next message. Codex, Muse and Antigravity switches wait for their sessions to close.
 A switch that waits gives up after 30 minutes and changes nothing; confirm it again then.
 Settings, MCP definitions, plugins, projects, and transcripts stay shared.
 
@@ -89,7 +92,7 @@ meanwhile. (A row that already says why its account waits, such as "Claude pause
 switch moves to no other account: it waits its own 2 hours.
 Right after a weekly limit refills, it waits for a new reading of the
 account in use instead of acting on the old number. **Leave out** excludes an account. An automatic
-switch has a 10-minute **Undo**. Codex and Muse only switch when you ask.
+switch has a 10-minute **Undo**. Codex, Muse and Antigravity only switch when you ask.
 
 **Early switch:** **Use weekly allowance before it resets** also starts on. Allowance that is left
 when a week resets is lost, so with this on AccountDeck keeps Claude Code on the account whose week

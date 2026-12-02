@@ -1,6 +1,6 @@
 # AccountDeck 2
 
-A Mac menu bar app in Python 3.14 with a web dashboard on `127.0.0.1`. It saves and switches the logins of three clients on one Mac user account: Claude Code in the terminal (`claude_cli`), Codex (`codex`) and Muse Code (`muse`). Builds before 2.1 also switched Claude Desktop (`claude`). This one does not: it never lists the accounts those builds saved for it and never opens a file in Claude Desktop's data folder, `~/Library/Application Support/Claude` (`tests/test_no_desktop.py`). The app shows the dashboard in a window of its own, a WKWebView, so WebKit is the browser engine a person sees.
+A Mac menu bar app in Python 3.14 with a web dashboard on `127.0.0.1`. It saves and switches the logins of four clients on one Mac user account: Claude Code in the terminal (`claude_cli`), Codex (`codex`), Muse Code (`muse`) and Antigravity's `agy` tool (`antigravity`). Builds before 2.1 also switched Claude Desktop (`claude`). This one does not: it never lists the accounts those builds saved for it and never opens a file in Claude Desktop's data folder, `~/Library/Application Support/Claude` (`tests/test_no_desktop.py`). The app shows the dashboard in a window of its own, a WKWebView, so WebKit is the browser engine a person sees.
 
 ## The rule that comes first
 The copy of this app installed on this Mac holds real logins. A dev run or a test that reaches them can sign real accounts out.
@@ -9,7 +9,7 @@ The copy of this app installed on this Mac holds real logins. A dev run or a tes
 - Never run, edit or delete anything in `~/Library/Application Support/AccountDeck2/` or `~/Applications/AccountDeck 2.app`. That is the live app and its data. One thing there is used and never changed: the Python in `runtime/python/`, which the commands below run.
 - Never stop the live app's process and never call its port. `tools/verify/doctor.py` prints both. The one exception is the quit step of the `accountdeck-install` skill, when Isaac asks for it.
 - Never run `install.sh` without `--no-launch --prefix <a temp folder>`, or `uninstall.sh` without `--prefix <a temp folder>` (it has no `--no-launch`). Never open an app installed that way: it would run on the real logins. The real install is the `accountdeck-install` skill, and it needs Isaac's OK every time.
-- Never run `claude`, `codex`, `muse` or `security` to test something. They use the real logins.
+- Never run `claude`, `codex`, `muse`, `agy` or `security` to test something. They use the real logins.
 - Kill only processes you started, by pid. Never kill by name: `pkill -f run.py` matches the live app. A demo's temp folder (`$TMPDIR/accountdeck2-demo-*`) is yours only if your run made it.
 - Never run `rm`. Use `trash`, or let a tool remove its own temp folder.
 
@@ -38,7 +38,7 @@ tools/verify/final_check.sh "$COPY" ~/.accountdeck/proof/<task> under-load
 ```
 
 ## Where things are
-- `accountdeck/engine.py` runs everything. `switching.py` sends an action to a client's switch: `switch_cli.py` (Claude Code), `switch_codex.py`, `switch_muse.py`.
+- `accountdeck/engine.py` runs everything. `switching.py` sends an action to a client's switch: `switch_cli.py` (Claude Code), `switch_codex.py`, `switch_muse.py`, `switch_antigravity.py`.
 - `recovery.py` settles a switch that stopped part way. `core.py` holds the encrypted vault, the store and the write-ahead switch record (`FileTransaction`). `operations.py` is the job runner.
 - `server.py` is the local web server and its request rules. `web/` is the dashboard: plain JavaScript and CSS, no build step.
 - `platform/` is the Mac side: the menu bar item, the dashboard window (`dashboard_window.py`), the Keychain.
